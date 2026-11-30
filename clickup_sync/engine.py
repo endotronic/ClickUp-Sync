@@ -34,7 +34,7 @@ from .naming import rewrite_links, sanitize
 from .notes.body import normalize_md, parse_body, render_body, Checklist
 from .notes.note import DateStr, Note
 from .state.db import StateDB
-from .vault import VaultIndex, VaultWriter
+from .vault import VaultIndex, VaultWriter, name_taken
 
 log = logging.getLogger("clickup_sync")
 
@@ -362,8 +362,9 @@ class Engine:
         n = 2
         while True:
             rel = f"{parent_rel}/{cand}" if parent_rel else cand
-            # directories only need unique names among siblings; task notes stay vault-unique
-            if not (self.root / rel).exists():
+            # directories only need unique names among siblings (case-insensitively); task notes
+            # stay vault-unique
+            if not name_taken(self.root / parent_rel if parent_rel else self.root, cand):
                 return rel
             cand = f"{base} ({n})"
             n += 1

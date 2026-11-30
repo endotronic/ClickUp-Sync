@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Any
 from .api.client import ClickUpError
 from .naming import sanitize
 from .notes.body import normalize_md
-from .notes.note import Note
+from .notes.note import Note, file_hash
+from .vault import VaultIndex, name_taken
 
 if TYPE_CHECKING:
     from .engine import Engine
@@ -42,27 +43,52 @@ def _page_title(note: Note) -> str:
     return stem
 
 
+def _doc_dir_len(parts: tuple, docs_dir: str, archive_dir: str) -> int | None:
+    """Number of path parts that make up the doc directory: .../Docs/<Doc> or .../Docs/_archive/<Doc>."""
+    if docs_dir not in parts:
+        return None
+    i = parts.index(docs_dir)
+    k = i + 3 if len(parts) > i + 1 and parts[i + 1] == archive_dir else i + 2
+    return k if len(parts) > k else None  # there must be a page file below the doc dir
+
+
 def sync_docs(engine: "Engine", pull: bool, push: bool) -> None:
     cfg = engine.cfg
     ws = engine.team
     docs_dir = cfg.layout.docs_dir
+    arch = cfg.layout.archive_dir
     by_container = {c.cid: c for c in engine.containers.values()}
+    tree_tasks = engine._tree.tasks if engine._tree is not None else {}
+    ws_mode = cfg.workspace_docs if cfg.workspace_docs != "auto" else ("two_way" if cfg.spaces == "all" else "off")
     remote_docs = []
-    for d in engine.client.iter_docs(ws):
-        if d.get("deleted") or d.get("archived"):
-            continue
-        par = d.get("parent") or {}
-        ptype = par.get("type")
-        c = by_container.get(str(par.get("id")))
-        if c is not None and PARENT_TYPES.get(c.kind) == ptype:
-            base_dir = f"{c.rel}/{docs_dir}"
-            can_pull, can_push = c.can_pull, c.can_push
-        elif ptype in WORKSPACE_TYPES and cfg.spaces == "all":
-            base_dir = docs_dir
-            can_pull = can_push = True
-        else:
-            continue
-        remote_docs.append((d, base_dir, can_pull and pull, can_push and push))
+    listings = [False, True] if cfg.layout.include_archived else [False]
+    seen_docs: set[str] = set()
+    for archived in listings:
+        for d in engine.client.iter_docs(ws, archived=archived):
+            if d.get("deleted") or d["id"] in seen_docs:
+                continue
+            seen_docs.add(d["id"])
+            par = d.get("parent") or {}
+            ptype, pid = par.get("type"), str(par.get("id"))
+            c = by_container.get(pid)
+            if ptype == 1 and pid in tree_tasks:
+                # a doc attached to a task: it lives with the task's list
+                c = by_container.get((tree_tasks[pid].get("list") or {}).get("id"))
+                if c is None:
+                    continue
+            elif not (c is not None and PARENT_TYPES.get(c.kind) == ptype):
+                c = None
+            if c is not None:
+                base_dir = f"{c.rel}/{docs_dir}"
+                can_pull, can_push = c.can_pull, c.can_push
+            elif ptype in WORKSPACE_TYPES and ws_mode != "off":
+                base_dir = docs_dir
+                can_pull, can_push = ws_mode in ("two_way", "pull_only"), ws_mode in ("two_way", "push_only")
+            else:
+                continue
+            if d.get("archived"):
+                base_dir = f"{base_dir}/{arch}"  # ClickUp's API cannot archive docs: pull only
+            remote_docs.append((d, base_dir, can_pull and pull, can_push and push))
 
     # index local page notes by page id, and doc dirs by doc id
     page_rel: dict[str, str] = {}
@@ -70,7 +96,8 @@ def sync_docs(engine: "Engine", pull: bool, push: bool) -> None:
     local_pages: list[str] = []
     for rel in list(engine.index.notes):
         parts = Path(rel).parts
-        if docs_dir not in parts:
+        k = _doc_dir_len(parts, docs_dir, arch)
+        if k is None:
             continue
         local_pages.append(rel)
         n = engine.index.note(rel)
@@ -80,15 +107,47 @@ def sync_docs(engine: "Engine", pull: bool, push: bool) -> None:
         if pid:
             page_rel[str(pid)] = rel
         if did:
-            i = parts.index(docs_dir)
-            doc_dir.setdefault(str(did), Path(*parts[: i + 2]).as_posix())
+            doc_dir.setdefault(str(did), Path(*parts[:k]).as_posix())
     for row in engine.db.all("doc"):
         if row.path and (engine.root / row.path).is_dir():
             doc_dir.setdefault(row.cid, row.path)
 
-    seen_pages: set[str] = set()
+    def local_state(ddir: str) -> dict[str, str]:
+        """Hashes of the files under a doc folder, read from disk."""
+        out = {}
+        root = engine.root / ddir
+        if root.is_dir():
+            for p in root.rglob("*.md"):
+                try:
+                    out[p.relative_to(engine.root).as_posix()] = file_hash(p.read_bytes())
+                except OSError:
+                    pass
+        return out
+
     for d, base_dir, can_pull, can_push in remote_docs:
         did = d["id"]
+        ddir = doc_dir.get(did)
+        # archived/unarchived in ClickUp, or moved: the doc folder follows ClickUp
+        if ddir is not None and str(Path(ddir).parent.as_posix()) != base_dir and can_pull:
+            new = f"{base_dir}/{Path(ddir).name}"
+            if not (engine.root / new).exists():
+                engine.writer.move(ddir, new)
+                engine.act('move "%s" -> "%s" (doc %s)', ddir, new, "archived" if d.get("archived") else "moved")
+                for pid_, r in list(page_rel.items()):
+                    if r.startswith(ddir + "/"):
+                        page_rel[pid_] = new + r[len(ddir):]
+                engine.index = VaultIndex.scan(engine.root)
+                local_pages = [new + r[len(ddir):] if r.startswith(ddir + "/") else r for r in local_pages]
+                ddir = new
+                engine.db.update("doc", did, path=ddir)
+        row = engine.db.get("doc", did)
+        if (
+            ddir is not None
+            and row is not None
+            and (row.extra or {}).get("updated") == d.get("date_updated")
+            and (row.extra or {}).get("files") == local_state(ddir)
+        ):
+            continue  # nothing changed on either side
         try:
             pages = engine.client.doc_pages(ws, did)
         except ClickUpError as e:
@@ -96,23 +155,29 @@ def sync_docs(engine: "Engine", pull: bool, push: bool) -> None:
             continue
         if isinstance(pages, dict):
             pages = pages.get("pages") or []
-        ddir = doc_dir.get(did)
         if ddir is None:
             if not can_pull:
                 continue
             ddir = f"{base_dir}/{sanitize(d.get('name') or 'Untitled')}"
             n = 2
-            while (engine.root / ddir).exists():
+            while name_taken(engine.root / base_dir, Path(ddir).name):
                 ddir = f"{base_dir}/{sanitize(d.get('name') or 'Untitled')} ({n})"
                 n += 1
             engine.writer.mkdir(ddir)
             engine.act('create folder "%s" for doc "%s"', ddir, d.get("name"))
         doc_dir[did] = ddir
-        engine.db.update("doc", did, path=ddir)
+        pushed_before = engine.stats.get("pages pushed", 0)
         for page, parent in _walk_pages(pages):
-            pid = page["id"]
-            seen_pages.add(pid)
+            if page.get("deleted"):
+                continue
             _sync_page(engine, d, ddir, page, parent, page_rel, can_pull, can_push)
+        # remember what we saw, to skip this doc until something changes
+        for r in page_rel.values():
+            if r.startswith(ddir + "/") and r not in local_pages:
+                local_pages.append(r)
+        # a push of ours changed date_updated: leave it unset so the next pass re-reads the doc once
+        updated = None if engine.stats.get("pages pushed", 0) != pushed_before else d.get("date_updated")
+        engine.db.update("doc", did, path=ddir, extra={"updated": updated, "files": local_state(ddir)})
 
     # new local pages
     if push:
@@ -123,10 +188,14 @@ def sync_docs(engine: "Engine", pull: bool, push: bool) -> None:
                 continue
             parts = Path(rel).parts
             i = parts.index(docs_dir)
-            if len(parts) < i + 3:
+            k = _doc_dir_len(parts, docs_dir, arch)
+            if k is None:
                 continue  # a loose file directly in Docs/
-            ddir = Path(*parts[: i + 2]).as_posix()
+            ddir = Path(*parts[:k]).as_posix()
             did = dir_to_doc.get(ddir)
+            if did is None and k == i + 3:
+                log.warning("%s: new docs can't be created archived (ClickUp's API cannot archive docs); move it out of %s", rel, arch)
+                continue
             container_rel = Path(*parts[:i]).as_posix() if i else ""
             c = next((c for c in engine.containers.values() if c.rel == container_rel), None)
             if c is not None and not c.can_push:
@@ -149,7 +218,7 @@ def sync_docs(engine: "Engine", pull: bool, push: bool) -> None:
                 engine.db.update("doc", did, path=ddir)
             # nested page: <Parent>/<Child>.md -> parent page note <Parent>.md beside the folder
             parent_pid = None
-            rel_in_doc = Path(*parts[i + 2:])
+            rel_in_doc = Path(*parts[k:])
             if len(rel_in_doc.parts) > 1:
                 parent_note_rel = f"{ddir}/{Path(*rel_in_doc.parts[:-1]).as_posix()}.md"
                 pn = engine.index.note(parent_note_rel) if parent_note_rel in engine.index.notes else None
@@ -196,7 +265,7 @@ def _sync_page(engine: "Engine", d: dict, ddir: str, page: dict, parent: dict | 
         stem = sanitize(rname)
         rel = f"{ddir}/{sub}{stem}.md"
         n = 2
-        while rel in engine.index.notes or (engine.root / rel).exists():
+        while rel in engine.index.notes or name_taken((engine.root / rel).parent, Path(rel).name):
             rel = f"{ddir}/{sub}{stem} ({n}).md"
             n += 1
         note = Note.new(Path(rel))

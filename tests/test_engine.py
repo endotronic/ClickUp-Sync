@@ -476,3 +476,49 @@ def test_plain_assignee_names_migrate_to_links(env):
     e.db.kv_set("layout_version", 1)  # as if written by an older layout
     e.run_pass()
     assert '"[[Test User]]"' in read(p)
+
+
+def test_docs_including_archived_and_task_docs(env):
+    fake, sid, lid, vault, make = env
+    t = fake.add_task(lid, "Has a doc")
+    d1 = fake.add_doc("Plan", {"id": sid, "type": 4})
+    fake.add_page(d1, "Overview", "Hello")
+    d2 = fake.add_doc("Dashboard", {"id": sid, "type": 4}, archived=True)
+    fake.add_page(d2, "Dashboard", "Old stats")
+    d3 = fake.add_doc("Task notes", {"id": t, "type": 1})
+    fake.add_page(d3, "Notes", "About the task")
+    d4 = fake.add_doc("Workspace doc", {"id": TEAM, "type": 7})
+    fake.add_page(d4, "Top", "ws")
+    e = make()
+    e.run_pass()
+    assert read(vault / "Home/Docs/Plan/Overview.md").endswith("Hello\n")
+    assert read(vault / "Home/Docs/_archive/Dashboard/Dashboard.md").endswith("Old stats\n")
+    assert read(vault / "Home/Chores/Docs/Task notes/Notes.md").endswith("About the task\n")
+    assert read(vault / "Docs/Workspace doc/Top.md").endswith("ws\n")  # spaces: all -> workspace docs on
+    # unchanged docs are not re-read
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if "/pages" in c[1]]
+    # archived in ClickUp later -> the doc folder moves to the archive folder
+    fake.docs[d1]["archived"] = True
+    e.run_pass()
+    assert (vault / "Home/Docs/_archive/Plan/Overview.md").exists() and not (vault / "Home/Docs/Plan").exists()
+    # local edit to a page pushes
+    p = vault / "Home/Docs/_archive/Plan/Overview.md"
+    p.write_text(read(p).replace("Hello", "Hello again"))
+    e.run_pass()
+    assert [x for x in fake.pages.values() if x["name"] == "Overview"][0]["content"] == "Hello again"
+
+
+def test_names_differing_only_in_case_do_not_collide(env):
+    fake, sid, lid, vault, make = env
+    fake.add_list(sid, "chores")  # vs "Chores"
+    d1 = fake.add_doc("Health dashboard", {"id": sid, "type": 4})
+    fake.add_page(d1, "P", "1")
+    d2 = fake.add_doc("Health Dashboard", {"id": sid, "type": 4})
+    fake.add_page(d2, "P", "2")
+    make().run_pass()
+    names = sorted(p.name.casefold() for p in (vault / "Home").iterdir())
+    assert len(names) == len(set(names)), names
+    docs = sorted(p.name.casefold() for p in (vault / "Home/Docs").iterdir())
+    assert len(docs) == len(set(docs)) == 2, docs

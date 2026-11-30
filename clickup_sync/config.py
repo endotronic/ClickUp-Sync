@@ -81,6 +81,9 @@ class Config(BaseModel):
     status_map: dict[str, str] = {}  # vault value -> ClickUp status; empty = verbatim
     priority_map: dict[str, int] = {"urgent": 1, "high": 2, "normal": 3, "low": 4}
     docs: bool = True
+    # Docs at the workspace level (not in any space) sync to <vault>/Docs/. "auto" = two_way when
+    # spaces is "all", otherwise off.
+    workspace_docs: Literal["auto", "two_way", "pull_only", "push_only", "off"] = "auto"
     attachments: bool = True
     conflicts_simple: Literal["newest_wins", "vault_wins", "clickup_wins"] = "newest_wins"
     dry_run: bool = False

@@ -33,6 +33,7 @@ layout:
   task_type: task                  # `type:` written on task notes (null to omit)
 
 docs: true
+workspace_docs: auto               # docs not in any space -> <vault>/Docs/: auto | two_way | pull_only | push_only | off
 attachments: true
 conflicts_simple: newest_wins      # newest_wins | vault_wins | clickup_wins
 

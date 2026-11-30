@@ -19,7 +19,7 @@ Two-way sync between a ClickUp workspace and a directory of Markdown files, such
 | Description | Note body (Markdown) |
 | Checklists | `## Checklist` sections of `- [ ]` items, nested by indentation |
 | Attachments | Files in `<List>/_attachments/<Task>/`, listed in `attachments` |
-| Docs | `<location>/Docs/<Doc>/<Page>.md`. Nested pages go in subfolders. |
+| Docs | `<location>/Docs/<Doc>/<Page>.md`, nested pages in subfolders. A doc attached to a task goes under the task's list. Workspace-level docs go in `Docs/` at the top (`workspace_docs`). Archived docs go in `Docs/_archive/` (ClickUp's API cannot archive docs, so this follows ClickUp). |
 
 Each synced note gets `clickup_id` and `clickup_url` (`clickup_list_id`, `clickup_space_id` and so on for folder notes). Nothing else in a note is touched. Frontmatter is edited line by line, so key order, comments, quoting and line endings stay exactly as they were.
 

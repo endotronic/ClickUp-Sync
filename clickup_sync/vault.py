@@ -19,6 +19,14 @@ def is_ignored_name(name: str) -> bool:
     return name.startswith(IGNORED_DIR_PREFIXES) or ".sync-conflict-" in name or name.endswith(".tmp")
 
 
+def name_taken(parent: Path, name: str) -> bool:
+    """Case-insensitive: two names differing only in case collide on Windows and macOS."""
+    if not parent.is_dir():
+        return False
+    want = name.casefold()
+    return any(p.name.casefold() == want for p in parent.iterdir())
+
+
 @dataclass
 class VaultIndex:
     root: Path

@@ -32,6 +32,8 @@ class FakeClickUp:
         self.calls: list[tuple[str, str]] = []
         self.deleted_lists: dict[str, dict] = {}
         self.grouping = "status"
+        self.docs: dict[str, dict] = {}
+        self.pages: dict[str, dict] = {}
         self.statuses = [
             {"status": "to do", "type": "open", "orderindex": 0},
             {"status": "in progress", "type": "custom", "orderindex": 1},
@@ -55,6 +57,17 @@ class FakeClickUp:
         lid = self.nid()
         self.lists[lid] = {"id": lid, "name": name, "space": {"id": space_id}, "folder": {"id": folder_id} if folder_id else None, "content": content}
         return lid
+
+    def add_doc(self, name: str, parent: dict, archived: bool = False) -> str:
+        did = "d" + self.nid()
+        self.docs[did] = {"id": did, "name": name, "parent": parent, "archived": archived, "deleted": False, "date_updated": self.tick()}
+        return did
+
+    def add_page(self, did: str, name: str, content: str = "") -> str:
+        pid = "p" + self.nid()
+        self.pages[pid] = {"id": pid, "doc_id": did, "name": name, "content": content, "pages": []}
+        self.docs[did]["date_updated"] = self.tick()
+        return pid
 
     def add_folder(self, space_id: str, name: str) -> str:
         fid = self.nid()
@@ -167,7 +180,23 @@ class FakeClickUp:
 
         if ver == "3":
             if re.match(r"workspaces/\d+/docs$", p):
-                return ok({"docs": []})
+                if method == "POST":
+                    did = self.add_doc(body["name"], body["parent"])
+                    return ok(self.docs[did])
+                arch = q.get("archived") == "true"
+                return ok({"docs": [d for d in self.docs.values() if bool(d.get("archived")) == arch], "next_cursor": ""})
+            if m2 := re.match(r"workspaces/\d+/docs/([^/]+)/pages$", p):
+                d = self.docs[m2.group(1)]
+                if method == "POST":
+                    pid = self.add_page(d["id"], body["name"], body.get("content", ""))
+                    return ok(self.pages[pid])
+                return ok([dict(x) for x in self.pages.values() if x["doc_id"] == d["id"]])
+            if m2 := re.match(r"workspaces/\d+/docs/([^/]+)/pages/([^/]+)$", p):
+                pg = self.pages[m2.group(2)]
+                if method == "PUT":
+                    pg.update({k: v for k, v in body.items() if k in ("name", "content")})
+                    self.docs[pg["doc_id"]]["date_updated"] = self.tick()
+                return ok(pg)
             m2 = re.match(r"workspaces/\d+/tasks/([^/]+)/home_list/([^/]+)$", p)
             if m2 and method == "PUT":
                 t = self.tasks[m2.group(1)]

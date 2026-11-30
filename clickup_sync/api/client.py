@@ -229,10 +229,12 @@ class ClickUpClient:
         return []
 
     # ------------------------------------------------------------------ docs
-    def iter_docs(self, workspace_id: str) -> Iterator[dict]:
+    def iter_docs(self, workspace_id: str, archived: bool = False) -> Iterator[dict]:
         cursor = None
         while True:
-            params = {"limit": 100}
+            params: dict[str, Any] = {"limit": 100}
+            if archived:
+                params["archived"] = "true"  # the listing omits archived docs unless asked
             if cursor:
                 params["next_cursor"] = cursor
             d = self.get(f"workspaces/{workspace_id}/docs", version=3, params=params)
