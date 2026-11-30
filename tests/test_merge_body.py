@@ -67,7 +67,7 @@ def test_non_checklist_heading_stays_in_description():
 
 
 def test_naming():
-    assert sanitize("stash / fluxion") == "stash - fluxion"
+    assert sanitize("photos / videos") == "photos - videos"
     assert sanitize('a: b?') == "a b"
     assert parse_link("[[Foo|bar]]") == ("name", "Foo")
     assert parse_link("https://app.clickup.com/t/86b0x3k2a") == ("id", "86b0x3k2a")

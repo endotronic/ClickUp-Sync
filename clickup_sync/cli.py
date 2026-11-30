@@ -49,6 +49,12 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("export-snapshot", help="write a full JSON backup of the workspace")
     s.add_argument("--out", default="snapshots")
     s.add_argument("--quick", action="store_true", help="skip per-task detail fetches")
+    o = sub.add_parser("outline", help="turn a Markdown bullet outline into lists and task notes (idempotent)")
+    o.add_argument("file", help="the outline (.md); '-' reads stdin")
+    o.add_argument("--into", required=True, help="the space's folder under the sync directory, e.g. 'Home Lab'")
+    o.add_argument("--priority", help="urgent | high | normal | low")
+    o.add_argument("--assignee", help="a workspace member's name, or 'me' for the token's user")
+    o.add_argument("--status", help="status for newly created tasks (default: the list's default)")
     sub.add_parser("pull", help="one pass: ClickUp -> vault only")
     sub.add_parser("push", help="one pass: vault -> ClickUp only")
     sub.add_parser("sync", help="one full two-way pass")
@@ -72,6 +78,23 @@ def main(argv: list[str] | None = None) -> None:
         from .snapshot import export_snapshot
 
         export_snapshot(client, team, Path(args.out), full_tasks=not args.quick)
+        return
+    if args.cmd == "outline":
+        from .outline import run_outline
+
+        assignee = args.assignee
+        if assignee and assignee.casefold() == "me":
+            u = client.user()
+            assignee = u.get("username") or u.get("email")
+        plan = run_outline(cfg, args.file, args.into, priority=args.priority, assignee=assignee, status=args.status)
+        for c in plan.created:
+            log.info("created %s", c)
+        for u in plan.updated:
+            log.info("updated %s", u)
+        for w in plan.warnings:
+            log.warning("%s", w)
+        log.info("outline: %d created, %d updated, %d unchanged%s", len(plan.created), len(plan.updated), plan.unchanged,
+                 " (dry run)" if cfg.dry_run else "; the sync service pushes them to ClickUp")
         return
     if args.cmd == "doctor":
         u = client.user()

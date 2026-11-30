@@ -43,6 +43,17 @@ A cautious first run looks like this:
 4. Switch the spaces you trust to `two_way`.
 5. Run `sync`, then review `git diff`.
 
+To seed ClickUp from a plan, write it as a Markdown bullet outline and run `outline`:
+
+```sh
+uv run clickup-sync outline plan.md --into "Home" --priority normal --assignee me
+```
+
+- **Mapping:** top-level bullets become lists, and nested bullets become tasks and subtasks.
+- **Links:** `[[note]]` links and URLs in a bullet are followed, and their contents become the task's description.
+- **Order:** files are written in outline order, and the sync creates them in ClickUp in that order, which is the order ClickUp shows them in.
+- **Re-runs:** re-running creates only what's missing. Existing items get the outline's priority, assignee, parent and linked description back. Their status, dates and checklists are left alone, and nothing outside the outline is touched.
+
 Every command accepts `-c config.yaml`, `--env-file <file>` (loads `KEY=VALUE` secrets), `--vault`, `--state`, `--dry-run`, `--confirm-deletions` and `-v`.
 
 ## What it looks like on disk

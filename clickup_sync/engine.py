@@ -726,11 +726,13 @@ class Engine:
             p = self.root / rel
             if not p.is_dir():
                 return []
-            return [
+            dirs = [
                 (f"{rel}/{d.name}" if rel else d.name)
-                for d in sorted(p.iterdir())
+                for d in p.iterdir()
                 if d.is_dir() and not d.name.startswith(".") and d.name not in skip_names
             ]
+            # new lists and folders are created in the order their notes were written
+            return sorted(dirs, key=lambda r: (self._dir_written(r), r))
 
         def folder_note_type(rel: str) -> str | None:
             fn = self._folder_note_rel(rel)
@@ -869,6 +871,17 @@ class Engine:
             out.append(rel)
         return out
 
+    def _creation_key(self, rel: str) -> tuple:
+        try:
+            return ((self.root / rel).stat().st_mtime, rel)
+        except OSError:
+            return (float("inf"), rel)
+
+    def _dir_written(self, rel: str) -> float:
+        """When a directory's content was first written: its earliest note's mtime."""
+        times = [p.stat().st_mtime for p in (self.root / rel).rglob("*.md") if p.is_file()]
+        return min(times) if times else float("inf")
+
     def _unique_stem(self, name: str, list_name: str, tid: str, except_rel: str | None = None) -> str:
         s = sanitize(name)
         for cand in (s, f"{s} ({sanitize(list_name)})", f"{s} ({tid})"):
@@ -979,7 +992,8 @@ class Engine:
 
         # --- create remote tasks for new local notes (parents first)
         if push:
-            self._create_remote_tasks(sorted(unlinked_set), remote)
+            # in the order the notes were written: ClickUp shows new tasks in creation order
+            self._create_remote_tasks(sorted(unlinked_set, key=self._creation_key), remote)
 
         # --- new notes from ClickUp
         for tid, rel in planned.items():
