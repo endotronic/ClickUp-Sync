@@ -8,3 +8,4 @@ __pycache__/
 snapshots/
 data/
 .local-notes/
+AGENTS.md
