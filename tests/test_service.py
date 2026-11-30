@@ -59,3 +59,16 @@ def test_incremental_after_local_list_creation(tmp_path):
     svc.engine.run_pass(tree=svc._incremental_tree(set()))
     assert [l["name"] for l in fake.lists.values()].count("New list") == 1
     assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+
+
+def test_deleting_a_list_folder_does_not_churn_between_full_scans(tmp_path):
+    fake, tid, svc = make_service(tmp_path)
+    svc._full()
+    import shutil
+    shutil.rmtree(tmp_path / "v/S/L")
+    svc.engine.run_pass(tree=svc._incremental_tree(set()))
+    assert not fake.lists
+    n = len(fake.calls)
+    svc.engine.run_pass(tree=svc._incremental_tree(set()))
+    assert not (tmp_path / "v/S/L").exists()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]

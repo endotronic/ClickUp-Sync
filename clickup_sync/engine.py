@@ -488,12 +488,34 @@ class Engine:
                 self.act('delete %s "%s" (%s) and its %d tasks: its folder was deleted', c.kind, c.name, c.cid, n)
                 if not self.cfg.dry_run:
                     self.db.update(c.kind, c.cid, deleted=True)
+                    self._prune_tree(c)
             self.stats[f"{c.kind}s {'archived' if mode == 'archive' else 'deleted'}"] += 1
 
         # deleting a whole space always needs an explicit confirmation
         weight = n + 1 if c.kind != "space" else max(n + 1, self.cfg.deletions.max_per_pass + 1)
         self._plan.append((weight, f'{mode} {c.kind} "{c.name}"', run))
         return True
+
+    def _prune_tree(self, c: Container) -> None:
+        """Drop a container we just deleted in ClickUp (and everything in it) from the cached tree,
+        so passes before the next full fetch don't see it as still there."""
+        tree = self._tree
+        if tree is None:
+            return
+        if c.kind == "space":
+            lists = {l for l, o in tree.lists.items() if o["_space_id"] == c.cid}
+            for f in [f for f, o in tree.folders.items() if o["space"]["id"] == c.cid]:
+                tree.folders.pop(f, None)
+            tree.spaces.pop(c.cid, None)
+        elif c.kind == "folder":
+            lists = {l for l, o in tree.lists.items() if o["_folder_id"] == c.cid}
+            tree.folders.pop(c.cid, None)
+        else:
+            lists = {c.cid}
+        for l in lists:
+            tree.lists.pop(l, None)
+        for t in [t for t, o in tree.tasks.items() if (o.get("list") or {}).get("id") in lists]:
+            tree.tasks.pop(t, None)
 
     def _remote_container_gone(self, kind: str, cid: str) -> bool:
         try:

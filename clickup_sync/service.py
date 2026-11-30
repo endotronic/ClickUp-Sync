@@ -263,8 +263,16 @@ def build_app(svc: Service):
     from starlette.routing import Route
 
     def _lan_only(request: Request) -> bool:
+        import ipaddress
+
         host = request.client.host if request.client else ""
-        return host.startswith(("127.", "10.", "192.168.", "172.", "::1", "fd", "fe80")) or host in ("localhost", "testclient")
+        if host in ("localhost", "testclient"):
+            return True
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return ip.is_private or ip.is_loopback or ip.is_link_local
 
     async def healthz(request: Request):
         ok = svc.healthy()
