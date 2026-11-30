@@ -30,6 +30,7 @@ class FakeClickUp:
         self.deps: list[dict] = []  # {task_id, depends_on}
         self.links: set[frozenset] = set()
         self.calls: list[tuple[str, str]] = []
+        self.deleted_lists: dict[str, dict] = {}
         self.statuses = [
             {"status": "to do", "type": "open", "orderindex": 0},
             {"status": "in progress", "type": "custom", "orderindex": 1},
@@ -177,14 +178,23 @@ class FakeClickUp:
             return ok({"user": USER})
         if p == "team":
             return ok({"teams": [{"id": TEAM, "name": "Fake", "members": [{"user": USER}]}]})
+        arch = q.get("archived") == "true"
         if p == f"team/{TEAM}/space":
             if method == "POST":
                 sid = self.add_space(body["name"])
                 return ok(self.spaces[sid])
-            return ok({"spaces": list(self.spaces.values())})
+            return ok({"spaces": [x for x in self.spaces.values() if bool(x.get("archived")) == arch]})
+        if m2 := re.match(r"(space|folder)/([^/]+)$", p):
+            coll = self.spaces if m2.group(1) == "space" else self.folders
+            if m2.group(2) not in coll:
+                return err(404, "not found", "SUBCAT_001")
+            if method == "DELETE":
+                del coll[m2.group(2)]
+                return ok({})
+            return ok(coll[m2.group(2)])
         if p == f"team/{TEAM}/task":
             gt = int(q.get("date_updated_gt") or 0)
-            ts = [self._task_out(t) for t in self.tasks.values() if int(t["date_updated"]) > gt and not t["archived"]]
+            ts = [self._task_out(t) for t in self.tasks.values() if int(t["date_updated"]) > gt and bool(t["archived"]) == arch]
             for t in ts:
                 t.pop("attachments", None)
             return ok({"tasks": ts, "last_page": True})
@@ -192,22 +202,31 @@ class FakeClickUp:
             if method == "POST":
                 fid = self.add_folder(m2.group(1), body["name"])
                 return ok(self.folders[fid])
-            fs = [dict(f, lists=[l for l in self.lists.values() if (l.get("folder") or {}).get("id") == f["id"]]) for f in self.folders.values() if f["space"]["id"] == m2.group(1)]
+            fs = [dict(f) for f in self.folders.values() if f["space"]["id"] == m2.group(1) and bool(f.get("archived")) == arch]
             return ok({"folders": fs})
         if m2 := re.match(r"space/([^/]+)/list$", p):
             if method == "POST":
                 lid = self.add_list(m2.group(1), body["name"], content=body.get("markdown_content", ""))
                 return ok(self.lists[lid])
-            return ok({"lists": [l for l in self.lists.values() if l["space"]["id"] == m2.group(1) and not l.get("folder")]})
+            return ok({"lists": [l for l in self.lists.values() if l["space"]["id"] == m2.group(1) and not l.get("folder") and bool(l.get("archived")) == arch]})
         if m2 := re.match(r"folder/([^/]+)/list$", p):
             if method == "POST":
                 f = self.folders[m2.group(1)]
                 lid = self.add_list(f["space"]["id"], body["name"], m2.group(1), content=body.get("markdown_content", ""))
                 return ok(self.lists[lid])
-            return ok({"lists": [l for l in self.lists.values() if (l.get("folder") or {}).get("id") == m2.group(1)]})
+            return ok({"lists": [l for l in self.lists.values() if (l.get("folder") or {}).get("id") == m2.group(1) and bool(l.get("archived")) == arch]})
         if m2 := re.match(r"list/([^/]+)$", p):
+            if m2.group(1) in self.deleted_lists:
+                return ok(dict(self.deleted_lists[m2.group(1)], deleted=True))
             l = self.lists[m2.group(1)]
+            if method == "DELETE":
+                self.deleted_lists[l["id"]] = self.lists.pop(l["id"])
+                for tid in [t for t, x in self.tasks.items() if x["list"]["id"] == l["id"]]:
+                    del self.tasks[tid]
+                return ok({})
             if method == "PUT":
+                if "archived" in body:
+                    l["archived"] = body["archived"]
                 if "markdown_content" in body:
                     l["content"] = _lossy(body["markdown_content"])
                 if "name" in body:
@@ -223,7 +242,7 @@ class FakeClickUp:
                         return err(400, "Status does not exist", "CRTSK_001")
                 tid = self.add_task(lid, body.pop("name"), **body)
                 return ok(self._task_out(self.tasks[tid]))
-            ts = [self._task_out(t) for t in self.tasks.values() if t["list"]["id"] == lid and not t["archived"]]
+            ts = [self._task_out(t) for t in self.tasks.values() if t["list"]["id"] == lid and bool(t["archived"]) == arch]
             if q.get("date_updated_gt"):
                 ts = [t for t in ts if int(t["date_updated"]) > int(q["date_updated_gt"])]
             for t in ts:

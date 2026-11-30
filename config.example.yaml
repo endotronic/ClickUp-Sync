@@ -23,6 +23,7 @@ layout:
   docs_dir: Docs
   checklist_heading: Checklist
   include_closed: true             # import closed tasks as notes
+  include_archived: true           # archived spaces/folders/lists/tasks sync with `archived: true`
   task_type: task                  # `type:` written on task notes (null to omit)
 
 docs: true
@@ -37,10 +38,11 @@ changes:
   webhooks_enabled: false
   # public_url: https://clickup-sync.example.net/webhook
 
+# Closing/archiving is the soft delete (synced as properties); deletion is real on both sides.
 deletions:
-  vault_deleted: archive           # archive | delete | ignore
-  clickup_deleted: trash           # trash (-> .clickup-sync/trash/) | delete | ignore
-  max_per_pass: 5                  # safety valve
+  vault_deleted: delete            # delete | archive | ignore   (note/dir deleted in the vault)
+  clickup_deleted: delete          # delete | trash (-> .clickup-sync/trash/) | ignore
+  max_per_pass: 5                  # safety valve: hold if a pass would delete more than this
 
 dry_run: false
 log_level: INFO

@@ -159,3 +159,24 @@ def test_move_between_lists(live):
     assert client.task(tid)["list"]["id"] == other["id"]
     stats = eng.run_pass()
     assert not stats, stats
+
+
+def test_archive_and_delete(live):
+    client, team, space, lst, eng, cfg = live
+    eng.run_pass()
+    ldir = cfg.vault_path / SCRATCH / sanitize(lst["name"])
+    (ldir / "Shelve me.md").write_text("---\narchived: true\n---\n")
+    (ldir / "Delete me.md").write_text("bye\n")
+    eng.run_pass()
+    ids = {}
+    for n in ("Shelve me", "Delete me"):
+        ids[n] = [l.split(": ")[1] for l in (ldir / f"{n}.md").read_text().splitlines() if l.startswith("clickup_id:")][0]
+    assert client.task(ids["Shelve me"])["archived"] is True
+    client.request("PUT", f"task/{ids['Shelve me']}", json={"archived": False})
+    (ldir / "Delete me.md").unlink()
+    eng.run_pass()
+    assert "archived" not in (ldir / "Shelve me.md").read_text()
+    with pytest.raises(Exception):
+        client.task(ids["Delete me"])
+    stats = eng.run_pass()
+    assert not stats, stats

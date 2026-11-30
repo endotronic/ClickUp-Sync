@@ -32,6 +32,17 @@ def _file_name(att: dict, taken: set[str]) -> str:
 def sync_task_attachments(engine: "Engine", t: dict, note: "Note", rel: str, pull: bool, push: bool) -> bool:
     """Returns True if the note's frontmatter changed."""
     if "attachments" not in t:
+        # List endpoints omit attachments. Only fetch the task when something could have changed:
+        # ClickUp bumps date_updated when an attachment is added, and local files are checked here.
+        row0 = engine.db.get("task", t.get("id") or "")
+        d0 = root0 = engine.root / engine._att_dir(rel)
+        local0 = {p.name for p in d0.iterdir() if p.is_file() and not p.name.startswith(".")} if root0.is_dir() else set()
+        if (
+            row0
+            and row0.remote_updated == int(t.get("date_updated") or 0)
+            and set((row0.extra or {}).get("att_files") or {}) == local0
+        ):
+            return False
         if engine.cfg.dry_run or not t.get("id"):
             return False
         try:

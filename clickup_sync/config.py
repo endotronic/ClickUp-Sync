@@ -32,8 +32,10 @@ class ChangesConfig(BaseModel):
 
 
 class DeletionConfig(BaseModel):
-    vault_deleted: Literal["archive", "delete", "ignore"] = "archive"
-    clickup_deleted: Literal["trash", "delete", "ignore"] = "trash"
+    # Archiving and closing are the "soft delete"; they sync as properties. A real deletion on one
+    # side is a real deletion on the other (keep the vault in git to get history back).
+    vault_deleted: Literal["delete", "archive", "ignore"] = "delete"
+    clickup_deleted: Literal["delete", "trash", "ignore"] = "delete"
     max_per_pass: int = 5
 
 
@@ -45,7 +47,7 @@ class LayoutConfig(BaseModel):
     docs_dir: str = "Docs"
     checklist_heading: str = "Checklist"  # used when a task has a single checklist with this (or default) name
     include_closed: bool = True
-    include_archived: bool = False
+    include_archived: bool = True  # archived spaces/folders/lists/tasks sync, marked `archived: true`
     task_type: str | None = "task"  # value written to `type:` on task notes; None to omit
     list_type: str | None = "list"
     folder_type: str | None = "folder"

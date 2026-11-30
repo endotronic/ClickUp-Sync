@@ -44,6 +44,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--state", default=None, help="override state_path")
     p.add_argument("--dry-run", action="store_true", default=None)
     p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--confirm-deletions", action="store_true", help="allow this run to exceed deletions.max_per_pass")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("export-snapshot", help="write a full JSON backup of the workspace")
     s.add_argument("--out", default="snapshots")
@@ -83,6 +84,7 @@ def main(argv: list[str] | None = None) -> None:
     from .engine import Engine
 
     engine = Engine(cfg, client)
+    engine.confirm_deletions = args.confirm_deletions
     if args.cmd == "pull":
         engine.run_pass(pull=True, push=False)
     elif args.cmd == "push":

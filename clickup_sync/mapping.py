@@ -20,7 +20,7 @@ PRIORITY_NAMES = {1: "urgent", 2: "high", 3: "normal", 4: "low"}
 PRIORITY_IDS = {v: k for k, v in PRIORITY_NAMES.items()}
 
 # Fields that merge three-way. Order matters only for logs.
-SCALAR_FIELDS = ["name", "status", "priority", "start", "due"]
+SCALAR_FIELDS = ["name", "status", "priority", "start", "due", "archived"]
 SET_FIELDS = ["assignees", "tags", "blocked_by", "blocking", "links"]
 OTHER_FIELDS = ["parent", "description", "checklists"]
 MERGE_FIELDS = SCALAR_FIELDS + SET_FIELDS + OTHER_FIELDS
@@ -42,6 +42,7 @@ P = {
     "links": "links",
     "attachments": "attachments",
     "aliases": "aliases",
+    "archived": "archived",
 }
 
 
@@ -217,6 +218,7 @@ def remote_canon(task: dict, ctx: Ctx) -> dict:
         "links": sorted(links),
         "description": normalize_md(desc),
         "checklists": checklists,
+        "archived": bool(task.get("archived")),
     }
 
 
@@ -284,6 +286,7 @@ def local_canon(note: Note, ctx: Ctx, checklist_names: set[str], space_status_ma
         "links": _resolve_links(note.get(P["links"]), ctx, "links", note)[0],
         "description": body.description,
         "checklists": [c.to_dict() for c in body.checklists],
+        "archived": note.get(P["archived"]) is True or str(note.get(P["archived"])).lower() == "true",
     }
 
 
@@ -317,6 +320,12 @@ def apply_to_note(note: Note, changes: dict, ctx: Ctx, *, space_status_map: dict
             val = [_link_value(t, ctx) for t in v] + unresolved
         elif f in ("assignees", "tags"):
             val = list(v)
+        elif f == "archived":
+            if v:
+                changed |= note.set(key, True)
+            else:
+                changed |= note.delete(key)
+            continue
         else:
             val = v
         empty = val is None or val == []
@@ -354,4 +363,6 @@ def remote_update_payload(changes: dict, ctx: Ctx, space_status_map: dict | None
             body[f"{key}_time"] = has_time
     if "description" in changes:
         body["markdown_content"] = changes["description"] or ""
+    if "archived" in changes:
+        body["archived"] = bool(changes["archived"])
     return body

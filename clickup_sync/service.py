@@ -62,9 +62,10 @@ class Service:
         hwm = self.engine.db.kv_get("remote_hwm", 0)
         space_ids = list(tree.spaces)
         newest = hwm
-        for t in self.client.iter_team_tasks(self.engine.team, updated_gt=hwm - 1000 if hwm else None, space_ids=space_ids):
-            tree.tasks[t["id"]] = t
-            newest = max(newest, int(t.get("date_updated") or 0))
+        for archived in (False, True) if self.cfg.layout.include_archived else (False,):
+            for t in self.client.iter_team_tasks(self.engine.team, updated_gt=hwm - 1000 if hwm else None, space_ids=space_ids, archived=archived):
+                tree.tasks[t["id"]] = t
+                newest = max(newest, int(t.get("date_updated") or 0))
         for tid in task_ids:
             if not tid:
                 continue

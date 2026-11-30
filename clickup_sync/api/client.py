@@ -197,7 +197,7 @@ class ClickUpClient:
                 return
             page += 1
 
-    def iter_team_tasks(self, team_id: str, *, updated_gt: int | None = None, space_ids: list[str] | None = None) -> Iterator[dict]:
+    def iter_team_tasks(self, team_id: str, *, updated_gt: int | None = None, space_ids: list[str] | None = None, archived: bool = False) -> Iterator[dict]:
         page = 0
         while True:
             params: list[tuple[str, Any]] = [
@@ -206,6 +206,7 @@ class ClickUpClient:
                 ("subtasks", "true"),
                 ("include_markdown_description", "true"),
                 ("order_by", "updated"),
+                ("archived", str(archived).lower()),
             ]
             if updated_gt is not None:
                 params.append(("date_updated_gt", updated_gt))

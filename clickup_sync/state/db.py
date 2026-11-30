@@ -39,7 +39,8 @@ class Row:
 
 
 class StateDB:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, read_only: bool = False):
+        self.read_only = read_only
         self.path = Path(path)
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,6 +103,8 @@ class StateDB:
         extra: dict | None = None,
         deleted: bool = False,
     ) -> None:
+        if self.read_only:
+            return
         with self._lock:
             self._conn.execute(
                 f"INSERT OR REPLACE INTO objects ({self._COLS}) VALUES (?,?,?,?,?,?,?,?)",
@@ -133,6 +136,8 @@ class StateDB:
         )
 
     def delete(self, kind: str, cid: str) -> None:
+        if self.read_only:
+            return
         with self._lock:
             self._conn.execute("DELETE FROM objects WHERE kind=? AND cid=?", (kind, cid))
 
@@ -142,6 +147,8 @@ class StateDB:
         return json.loads(r[0]) if r else default
 
     def kv_set(self, key: str, value: Any) -> None:
+        if self.read_only:
+            return
         with self._lock:
             self._conn.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", (key, json.dumps(value)))
 

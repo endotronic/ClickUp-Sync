@@ -163,7 +163,7 @@ def test_rename_remote_rewrites_links(env):
     assert read(other) == "See [[New name]] and [[New name|it]].\n"
 
 
-def test_remote_delete_trashes(env):
+def test_remote_delete_deletes_note(env):
     fake, sid, lid, vault, make = env
     a = fake.add_task(lid, "Doomed")
     e = make()
@@ -171,7 +171,94 @@ def test_remote_delete_trashes(env):
     del fake.tasks[a]
     e.run_pass()
     assert not (vault / "Home/Chores/Doomed.md").exists()
-    assert (vault / ".clickup-sync/trash/Home/Chores/Doomed.md").exists()
+    assert not (vault / ".clickup-sync").exists()
+
+
+def test_local_delete_deletes_task(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Gone soon")
+    e = make()
+    e.run_pass()
+    (vault / "Home/Chores/Gone soon.md").unlink()
+    e.run_pass()
+    assert a not in fake.tasks
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+    assert not (vault / "Home/Chores/Gone soon.md").exists()
+
+
+def test_archive_is_a_property_both_ways(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Old idea")
+    b = fake.add_task(lid, "Done thing", status="complete")
+    e = make()
+    e.run_pass()
+    pa = vault / "Home/Chores/Old idea.md"
+    assert "status: complete" in read(vault / "Home/Chores/Done thing.md")
+    # archived in ClickUp -> property, note stays
+    fake._apply(fake.tasks[a], {"archived": True})
+    e.run_pass()
+    assert "archived: true" in read(pa)
+    # unarchive locally -> ClickUp
+    touch_later(pa, read(pa).replace("archived: true\n", ""))
+    e.run_pass()
+    assert fake.tasks[a]["archived"] is False
+    # archive locally -> ClickUp; archived tasks keep syncing edits
+    touch_later(pa, read(pa).replace("type: task\n", "type: task\narchived: true\n"))
+    e.run_pass()
+    assert fake.tasks[a]["archived"] is True
+    fake._apply(fake.tasks[a], {"priority": 1})
+    e.run_pass()
+    assert "priority: urgent" in read(pa)
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+
+
+def test_list_archive_and_delete(env):
+    fake, sid, lid, vault, make = env
+    l2 = fake.add_list(sid, "Errands")
+    fake.add_task(l2, "Post office")
+    fake.add_task(lid, "Dishes")
+    e = make()
+    e.run_pass()
+    # archive the list in ClickUp -> folder note property; tasks still synced
+    fake.lists[l2]["archived"] = True
+    e.run_pass()
+    assert "archived: true" in read(vault / "Home/Errands/Errands.md")
+    assert (vault / "Home/Errands/Post office.md").exists()
+    # unarchive locally -> ClickUp
+    fn = vault / "Home/Errands/Errands.md"
+    fn.write_text(read(fn).replace("archived: true\n", ""))
+    e.run_pass()
+    assert fake.lists[l2]["archived"] is False
+    # delete the list in ClickUp -> its folder goes, unsynced files stay
+    (vault / "Home/Errands/scratch.txt").write_text("mine\n")
+    fake.handler(__import__("httpx").Request("DELETE", f"https://api.clickup.com/api/v2/list/{l2}"))
+    e.run_pass()
+    assert not (vault / "Home/Errands/Post office.md").exists()
+    assert not (vault / "Home/Errands/Errands.md").exists()
+    assert (vault / "Home/Errands/scratch.txt").exists()
+    # delete a list folder locally -> list deleted in ClickUp
+    import shutil
+    shutil.rmtree(vault / "Home/Chores")
+    e.run_pass()
+    assert lid not in fake.lists and not [t for t in fake.tasks.values() if t["list"]["id"] == lid]
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+    assert not (vault / "Home/Chores").exists()
+
+
+def test_pull_only_recreates_deleted_note(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Keep me")
+    e = make(spaces=[SpaceConfig(name="Home", mode="pull_only")])
+    e.run_pass()
+    (vault / "Home/Chores/Keep me.md").unlink()
+    e.run_pass()
+    assert a in fake.tasks and (vault / "Home/Chores/Keep me.md").exists()
 
 
 def test_deletion_hold(env):
@@ -238,3 +325,41 @@ def test_folders_and_moves(env):
     n = len(fake.calls)
     e.run_pass()
     assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+
+
+def test_dry_run_then_pull_never_deletes(env):
+    """Regression: a dry run recorded paths it never created; the next pull then 'saw' a deleted
+    space and deleted it in ClickUp."""
+    fake, sid, lid, vault, make = env
+    fake.add_task(lid, "Precious")
+    make(dry_run=True).run_pass()
+    e = make()
+    e.run_pass(pull=True, push=False)
+    assert sid in fake.spaces and lid in fake.lists
+    assert not [c for c in fake.calls if c[0] in ("DELETE", "PUT", "POST")]
+    assert (vault / "Home/Chores/Precious.md").exists()
+
+
+def test_pull_only_run_never_deletes_remote(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Stay")
+    e = make()
+    e.run_pass()
+    import shutil
+    shutil.rmtree(vault / "Home/Chores")
+    e.run_pass(pull=True, push=False)
+    assert lid in fake.lists and a in fake.tasks
+
+
+def test_space_deletion_needs_confirmation(env):
+    fake, sid, lid, vault, make = env
+    fake.add_task(lid, "One task")
+    e = make()
+    e.run_pass()
+    import shutil
+    shutil.rmtree(vault / "Home")
+    e.run_pass()
+    assert sid in fake.spaces and e.deletion_hold
+    e.confirm_deletions = True
+    e.run_pass()
+    assert sid not in fake.spaces

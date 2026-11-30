@@ -123,6 +123,21 @@ class VaultWriter:
             return
         atomic_write(self.root / rel, data)
 
+    def delete(self, rel: str) -> None:
+        if self.dry_run:
+            log.info("DRY-RUN would delete %s", rel)
+            return
+        (self.root / rel).unlink(missing_ok=True)
+
+    def rmdir(self, rel: str) -> None:
+        """Remove a directory if it is empty."""
+        if self.dry_run or not rel or rel == ".":
+            return
+        try:
+            (self.root / rel).rmdir()
+        except OSError:
+            pass
+
     def trash(self, rel: str, trash_dir: str = ".clickup-sync/trash") -> str:
         dst = f"{trash_dir}/{rel}"
         n = 1

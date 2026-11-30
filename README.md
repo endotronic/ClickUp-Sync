@@ -14,6 +14,7 @@ Two-way sync between a ClickUp workspace and a directory of Markdown files, such
 | Status, priority, assignees, tags | `status`, `priority`, `assignees`, `tags` properties |
 | Start, due, closed, created dates | `start`, `due`, `completed`, `created` (`YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM` when ClickUp has a time) |
 | Dependencies and links | `blocked_by`, `blocking`, `links` as wikilinks |
+| Archived (tasks, lists; spaces and folders read-only) | `archived: true` on the note / folder note |
 | Description | Note body (Markdown) |
 | Checklists | `## Checklist` sections of `- [ ]` items, nested by indentation |
 | Attachments | Files in `<List>/_attachments/<Task>/`, listed in `attachments` |
@@ -32,7 +33,19 @@ For every synced field, the state database stores the value each side had at the
   - Scalar fields go to the side edited most recently. The losing value is shown in a `> [!warning] Sync conflict` callout.
   - Descriptions are never auto-merged. The note keeps its own text, gets the ClickUp version in a callout, and is marked `sync_conflict: true`. Delete the callout and the flag when you've merged them; the next pass pushes your result.
 
-Deleting a note archives the task. Deleting a task moves the note to `.clickup-sync/trash/`. If a single pass would delete more than `deletions.max_per_pass` items, nothing is deleted until you `POST /admin/confirm-deletions`. This protects against a vault mount that comes up empty.
+### Closing, archiving and deleting
+
+Closing and archiving are the soft delete. A closed task keeps its note with the closed `status` and a `completed` date. An archived task, list, folder or space keeps its note (or folder) with `archived: true`. Edits to closed and archived items sync like any other. Tasks and lists can be archived or unarchived from either side. ClickUp's API cannot archive spaces or folders, so for those the property only comes from ClickUp.
+
+Deletion is real deletion on both sides:
+
+- Deleting a task note deletes the task in ClickUp.
+- Deleting a list's or folder's directory deletes it in ClickUp, with everything in it.
+- Deleting something in ClickUp deletes its note or directory. Files the sync doesn't own are left in place.
+
+The model assumes the sync directory is a git repository: "finished" lives in properties, and anything deleted is still in git history. To soften this, set `deletions.vault_deleted: archive` (archive in ClickUp instead) or `deletions.clickup_deleted: trash` (move to `.clickup-sync/trash/`).
+
+Safety valve: if one pass would delete more than `deletions.max_per_pass` items in total, nothing is deleted. This protects against a vault mount that comes up empty. A directory counts as one item per task inside it. To go ahead, `POST /admin/confirm-deletions` or run with `--confirm-deletions`. In a `pull_only` space, a deleted note is restored from ClickUp instead.
 
 ## Running
 
@@ -63,7 +76,8 @@ HTTP endpoints:
 
 ## Limits worth knowing
 
-- ClickUp's API can't turn a subtask back into a top-level task, and can't delete attachments. Both are logged and left alone.
+- ClickUp's API can't turn a subtask back into a top-level task, can't delete attachments, can't move lists between folders, and can't archive spaces or folders. These are logged and left alone.
+- Doc pages are not deleted in either direction.
 - Free plans are limited to 100 requests per minute. The client throttles itself, so the first import of a large workspace takes a few minutes.
 - Comments, time tracking, custom fields, goals and whiteboards are not synced.
 

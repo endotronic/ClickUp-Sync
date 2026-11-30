@@ -57,6 +57,10 @@ class Container:
     obj: dict = field(default_factory=dict)
 
     @property
+    def archived(self) -> bool:
+        return bool(self.obj.get("archived"))
+
+    @property
     def can_pull(self) -> bool:
         return self.sc.mode in ("two_way", "pull_only")
 
@@ -80,6 +84,8 @@ class Engine:
         self.client = client
         self.root = Path(cfg.vault_path)
         self.db = db or StateDB(cfg.state_path)
+        if cfg.dry_run:
+            self.db.read_only = True  # a dry run must leave no trace, including in the state DB
         self.writer = VaultWriter(self.root, cfg.dry_run)
         self.team = str(cfg.workspace_id)
         self.ctx: Ctx | None = None
@@ -97,6 +103,8 @@ class Engine:
         self._members_loaded = False
         self._current_dir: str | None = None
         self._tree: RemoteTree | None = None
+        self._plan: list[tuple[int, str, Any]] = []  # (weight, description, action) deletions
+        self._dir_by_id: dict[tuple[str, str], str] = {}
         self._touched: set[str] = set()  # other ends of relations changed in this pass
 
     # ------------------------------------------------------------------ util
@@ -162,30 +170,34 @@ class Engine:
     # ---------------------------------------------------------------- remote
     def fetch_tree(self) -> RemoteTree:
         tree = RemoteTree()
-        for sp in self.client.spaces(self.team):
+        arch = self.cfg.layout.include_archived
+        spaces = self.client.spaces(self.team) + (self.client.spaces(self.team, archived=True) if arch else [])
+        for sp in spaces:
             sc = self.cfg.space_for(sp["id"], sp["name"])
-            if not sc:
+            if not sc or sp["id"] in tree.spaces:
                 continue
             tree.spaces[sp["id"]] = sp
-            for f in self.client.folders(sp["id"]):
-                if not f.get("hidden"):
-                    tree.folders[f["id"]] = f
-                for l in f.get("lists") or self.client.folder_lists(f["id"]):
-                    l = dict(l)
-                    l["_space_id"] = sp["id"]
-                    l["_folder_id"] = None if f.get("hidden") else f["id"]
-                    tree.lists[l["id"]] = l
-            for l in self.client.folderless_lists(sp["id"]):
-                l = dict(l)
-                l["_space_id"] = sp["id"]
-                l["_folder_id"] = None
-                tree.lists[l["id"]] = l
+            folders = self.client.folders(sp["id"]) + (self.client.folders(sp["id"], archived=True) if arch else [])
+            for f in folders:
+                if f.get("hidden"):
+                    continue  # its lists are the space's folderless lists
+                tree.folders[f["id"]] = f
+                lists = self.client.folder_lists(f["id"]) + (self.client.folder_lists(f["id"], archived=True) if arch else [])
+                for l in lists:
+                    tree.lists[l["id"]] = dict(l, _space_id=sp["id"], _folder_id=f["id"])
+            lists = self.client.folderless_lists(sp["id"]) + (self.client.folderless_lists(sp["id"], archived=True) if arch else [])
+            for l in lists:
+                tree.lists[l["id"]] = dict(l, _space_id=sp["id"], _folder_id=None)
         for lid in tree.lists:
             for t in self.client.iter_list_tasks(lid):
                 # a task can show up in several lists; its home list wins
                 if t["id"] in tree.tasks and (t.get("list") or {}).get("id") != lid:
                     continue
                 tree.tasks[t["id"]] = t
+        if arch and tree.spaces:
+            for t in self.client.iter_team_tasks(self.team, space_ids=list(tree.spaces), archived=True):
+                if (t.get("list") or {}).get("id") in tree.lists:
+                    tree.tasks[t["id"]] = t
         return tree
 
     # ------------------------------------------------------------------ pass
@@ -203,6 +215,7 @@ class Engine:
             if tree is None:
                 tree = self.fetch_tree()
             self._tree = tree
+            self._plan = []
             log.info(
                 "pass start: %d spaces, %d folders, %d lists, %d tasks remote; %d notes local",
                 len(tree.spaces), len(tree.folders), len(tree.lists), len(tree.tasks), len(self.index.notes),
@@ -223,21 +236,37 @@ class Engine:
             return self.stats
 
     # ------------------------------------------------------------- structure
-    def _match_dir(self, kind: str, cid: str, parent_rel: str, name: str, id_key: str) -> str | None:
+    def _build_dir_index(self) -> None:
+        """(kind, id) -> directory, from folder notes anywhere in the vault (survives local moves)."""
+        self._dir_by_id: dict[tuple[str, str], str] = {}
+        for rel in self.index.notes:
+            p = Path(rel)
+            if p.stem != p.parent.name:
+                continue
+            n = self.index.note(rel)
+            if n is None:
+                continue
+            for kind in ("space", "folder", "list"):
+                v = n.get(f"clickup_{kind}_id")
+                if v:
+                    self._dir_by_id.setdefault((kind, str(v)), p.parent.as_posix())
+
+    def _match_dir(self, kind: str, cid: str, parent_rel: str, name: str) -> str | None:
+        id_key = f"clickup_{kind}_id"
         row = self.db.get(kind, cid)
-        if row and row.path is not None and (self.root / row.path).is_dir():
-            return row.path
+        if row and row.path and (self.root / row.path).is_dir():
+            fn = self._folder_note_rel(row.path)
+            n = self.index.note(fn) if fn in self.index.notes else None
+            if n is None or str(n.get(id_key) or "") in ("", cid):
+                return row.path
+        rel = self._dir_by_id.get((kind, cid))
+        if rel:
+            return rel
         parent = self.root / parent_rel
         if not parent.is_dir():
             return None
-        candidates = sorted(p for p in parent.iterdir() if p.is_dir() and not p.name.startswith("."))
-        for d in candidates:
-            rel = (Path(parent_rel) / d.name).as_posix() if parent_rel else d.name
-            n = self.index.note(self._folder_note_rel(rel)) if self._folder_note_rel(rel) in self.index.notes else None
-            if n is not None and str(n.get(id_key) or "") == cid:
-                return rel
         want = sanitize(name).casefold()
-        for d in candidates:
+        for d in sorted(p for p in parent.iterdir() if p.is_dir() and not p.name.startswith(".")):
             if d.name.casefold() != want:
                 continue
             rel = (Path(parent_rel) / d.name).as_posix() if parent_rel else d.name
@@ -256,7 +285,8 @@ class Engine:
         n = 2
         while True:
             rel = f"{parent_rel}/{cand}" if parent_rel else cand
-            if not (self.root / rel).exists() and not self.index.stem_taken(cand):
+            # directories only need unique names among siblings; task notes stay vault-unique
+            if not (self.root / rel).exists():
                 return rel
             cand = f"{base} ({n})"
             n += 1
@@ -294,58 +324,199 @@ class Engine:
     def _sync_structure(self, tree: RemoteTree, pull: bool, push: bool) -> None:
         self.containers = {}
         self.dir_to_list = {}
-        for sid, sp in tree.spaces.items():
-            sc = self.cfg.space_for(sid, sp["name"])
-            assert sc
-            folder_name = sc.folder or sp["name"]
-            rel = self._match_dir("space", sid, "", folder_name, "clickup_space_id")
-            c = Container("space", sid, sp["name"], rel or "", sid, sc, sp)
-            if rel is None:
-                if not (pull and c.can_pull):
-                    continue
-                rel = self._unique_dir("", folder_name)
-                c.rel = rel
-                self.writer.mkdir(rel)
-                self.act('create folder "%s" for space "%s"', rel, sp["name"])
-            self.containers[sid] = c
-            self._ensure_folder_note(c)
-            self.db.update("space", sid, path=rel, deleted=False)
-        for fid, f in tree.folders.items():
-            sp = self.containers.get(f["space"]["id"])
-            if not sp:
-                continue
-            rel = self._match_dir("folder", fid, sp.rel, f["name"], "clickup_folder_id")
-            c = Container("folder", fid, f["name"], rel or "", sp.cid, sp.sc, f)
-            if rel is None:
-                if not (pull and c.can_pull):
-                    continue
-                rel = self._unique_dir(sp.rel, f["name"])
-                c.rel = rel
-                self.writer.mkdir(rel)
-                self.act('create folder "%s" for ClickUp folder "%s"', rel, f["name"])
-            self.containers[fid] = c
-            self._ensure_folder_note(c)
-            self.db.update("folder", fid, path=rel, deleted=False)
-        for lid, l in tree.lists.items():
-            parent = self.containers.get(l["_folder_id"] or l["_space_id"])
-            if not parent:
-                continue
-            rel = self._match_dir("list", lid, parent.rel, l["name"], "clickup_list_id")
-            c = Container("list", lid, l["name"], rel or "", parent.space_id, parent.sc, l)
-            if rel is None:
-                if not (pull and c.can_pull):
-                    continue
-                rel = self._unique_dir(parent.rel, l["name"])
-                c.rel = rel
-                self.writer.mkdir(rel)
-                self.act('create folder "%s" for list "%s"', rel, l["name"])
-            self.containers[lid] = c
-            self.dir_to_list[rel] = lid
-            self._ensure_folder_note(c)
-            self._sync_list_description(c, pull, push)
-            self.db.update("list", lid, path=rel, deleted=False, extra={"name": l["name"]})
+        self._build_dir_index()
+        moved = False
+        for kind, items in (("space", tree.spaces), ("folder", tree.folders), ("list", tree.lists)):
+            for cid, obj in items.items():
+                if kind == "space":
+                    parent = None
+                    sc = self.cfg.space_for(cid, obj["name"])
+                    assert sc
+                    parent_rel, dir_name, space_id = "", sc.folder or obj["name"], cid
+                else:
+                    pid = obj["space"]["id"] if kind == "folder" else (obj["_folder_id"] or obj["_space_id"])
+                    parent = self.containers.get(pid)
+                    if parent is None:
+                        continue
+                    sc, parent_rel, dir_name, space_id = parent.sc, parent.rel, obj["name"], parent.space_id
+                row = self.db.get(kind, cid)
+                rel = self._match_dir(kind, cid, parent_rel, dir_name)
+                c = Container(kind, cid, obj["name"], rel or "", space_id, sc, obj)
+                if rel is None:
+                    if row and row.path and not row.deleted:
+                        # it was synced and its directory is gone: deleted in the vault
+                        if self._plan_local_container_delete(c, tree, pull, push):
+                            continue
+                    if not (pull and c.can_pull):
+                        continue
+                    rel = self._unique_dir(parent_rel, dir_name)
+                    c.rel = rel
+                    self.writer.mkdir(rel)
+                    self.act('create folder "%s" for %s "%s"', rel, kind, obj["name"])
+                elif kind != "space" and Path(rel).parent.as_posix() != (parent_rel or "."):
+                    prev_parent = (row.extra or {}).get("parent") if row else None
+                    if prev_parent and prev_parent != parent.cid and pull and c.can_pull:
+                        new_rel = self._unique_dir(parent_rel, dir_name)
+                        self.writer.move(rel, new_rel)
+                        self.act('move "%s" -> "%s" (%s moved in ClickUp)', rel, new_rel, kind)
+                        rel = c.rel = new_rel
+                        moved = True
+                    elif not prev_parent or prev_parent == parent.cid:
+                        log.info('%s "%s" is at %s locally; ClickUp has it under "%s" (moving %ss via the API is not supported)', kind, obj["name"], rel, parent.name, kind)
+                self.containers[cid] = c
+                if kind == "list":
+                    self.dir_to_list[rel] = cid
+                extra = dict(row.extra) if row else {}
+                extra.update(name=obj["name"], parent=parent.cid if parent else None)
+                self.db.update(kind, cid, path=rel, deleted=False, extra=extra)
+                self._ensure_folder_note(c)
+                self._sync_container_archived(c, pull, push)
+                if kind == "list":
+                    self._sync_list_description(c, pull, push)
+        if moved:
+            self.index = VaultIndex.scan(self.root)
+        self._plan_remote_container_deletes(tree, pull)
         if push:
             self._create_local_containers(tree)
+
+    def _container_tasks(self, c: Container, tree: RemoteTree) -> int:
+        lists = {c.cid} if c.kind == "list" else {
+            lid for lid, l in tree.lists.items() if c.cid in (l["_space_id"], l["_folder_id"])
+        }
+        return sum(1 for t in tree.tasks.values() if (t.get("list") or {}).get("id") in lists)
+
+    def _plan_local_container_delete(self, c: Container, tree: RemoteTree, pull: bool, push: bool) -> bool:
+        """Directory of a synced container is gone. Returns True if it should not be recreated."""
+        mode = self.cfg.deletions.vault_deleted
+        if mode == "ignore" or (not push and c.can_push):
+            return True  # never touch ClickUp from a pull-only run
+        if not c.can_push:
+            return False  # ClickUp is authoritative here: recreate the directory
+        n = self._container_tasks(c, tree)
+        if mode == "archive" and c.kind != "list":
+            log.warning('%s "%s" was deleted locally, but ClickUp\'s API cannot archive %ss; leaving it in ClickUp', c.kind, c.name, c.kind)
+            return True
+
+        def run():
+            if mode == "archive":
+                self.client.request("PUT", f"list/{c.cid}", json={"archived": True})
+                self.act('archive list "%s" (%s): its folder was deleted', c.name, c.cid)
+            else:
+                self.client.request("DELETE", f"{c.kind}/{c.cid}")
+                self.act('delete %s "%s" (%s) and its %d tasks: its folder was deleted', c.kind, c.name, c.cid, n)
+                if not self.cfg.dry_run:
+                    self.db.update(c.kind, c.cid, deleted=True)
+            self.stats[f"{c.kind}s {'archived' if mode == 'archive' else 'deleted'}"] += 1
+
+        # deleting a whole space always needs an explicit confirmation
+        weight = n + 1 if c.kind != "space" else max(n + 1, self.cfg.deletions.max_per_pass + 1)
+        self._plan.append((weight, f'{mode} {c.kind} "{c.name}"', run))
+        return True
+
+    def _remote_container_gone(self, kind: str, cid: str) -> bool:
+        try:
+            obj = self.client.get(f"{kind}/{cid}")
+        except ClickUpError as e:
+            return e.status in (401, 403, 404)
+        return bool(obj.get("deleted"))
+
+    def _plan_remote_container_deletes(self, tree: RemoteTree, pull: bool) -> None:
+        mode = self.cfg.deletions.clickup_deleted
+        present = {"space": tree.spaces, "folder": tree.folders, "list": tree.lists}
+        planned_dirs: list[str] = []
+        for kind in ("space", "folder", "list"):
+            for row in self.db.all(kind):
+                if row.cid in present[kind] or not row.path:
+                    continue
+                if not (self.root / row.path).is_dir() or any(row.path == d or row.path.startswith(d + "/") for d in planned_dirs):
+                    self.db.update(kind, row.cid, deleted=True)
+                    continue
+                if not self._remote_container_gone(kind, row.cid):
+                    log.info('%s %s (%s) is no longer in scope; leaving its folder alone and no longer syncing it', kind, row.cid, row.path)
+                    self.db.update(kind, row.cid, deleted=True)
+                    continue
+                if mode == "ignore" or not pull:
+                    continue
+                c = next((x for x in self.containers.values() if x.rel and (row.path == x.rel)), None)
+                if c is not None and not c.can_pull:
+                    continue
+                planned_dirs.append(row.path)
+                n = sum(1 for r in self.index.notes if r.startswith(row.path + "/"))
+
+                def run(kind=kind, row=row):
+                    self._delete_local_dir(row.path, f"{kind} was deleted in ClickUp")
+                    self.stats[f"{kind} folders deleted"] += 1
+                    if not self.cfg.dry_run:
+                        self.db.update(kind, row.cid, deleted=True)
+
+                self._plan.append((max(n, 1), f'delete folder "{row.path}"', run))
+
+    def _delete_local_dir(self, rel: str, reason: str) -> None:
+        """Remove what the sync owns under rel (synced notes, folder notes, attachments); keep anything else."""
+        if self.cfg.deletions.clickup_deleted == "trash":
+            dst = self.writer.trash(rel)
+            self.act('move "%s" to "%s": %s', rel, dst, reason)
+            return
+        kept = []
+        root = self.root / rel
+        for p in sorted(root.rglob("*"), reverse=True):
+            r = p.relative_to(self.root).as_posix()
+            if p.is_dir():
+                self.writer.rmdir(r)
+                continue
+            owned = f"/{self.cfg.layout.attachments_dir}/" in f"/{r}"
+            if p.suffix == ".md":
+                n = self.index.note(r) if r in self.index.notes else None
+                owned = n is not None and (
+                    any(str(k).startswith("clickup_") for k in n.fm) or p.stem == p.parent.name
+                )
+            if owned:
+                self.writer.delete(r)
+                self.index.remove(r)
+            else:
+                kept.append(r)
+        self.writer.rmdir(rel)
+        self.act('delete "%s": %s%s', rel, reason, f" (kept {len(kept)} unsynced files)" if kept else "")
+        if kept:
+            log.warning("kept unsynced files under %s: %s", rel, kept[:10])
+
+    def _sync_container_archived(self, c: Container, pull: bool, push: bool) -> None:
+        """`archived: true` on the folder note <-> archived in ClickUp (lists both ways; spaces and folders pull only)."""
+        if not self.cfg.layout.folder_notes:
+            return
+        rel = self._folder_note_rel(c.rel)
+        note = self.index.note(rel) if rel in self.index.notes else None
+        if note is None:
+            return
+        local, remote = bool(note.get("archived")), c.archived
+        row = self.db.get(c.kind, c.cid)
+        extra = dict(row.extra) if row else {}
+        base = extra.get("archived") or {"l": remote, "r": remote}
+        lchg, rchg = local != base["l"], remote != base["r"]
+        new = {"l": local, "r": remote}
+        if local != remote:
+            if rchg or not lchg:
+                if pull and c.can_pull:
+                    if remote:
+                        note.set("archived", True)
+                    else:
+                        note.delete("archived")
+                    self.writer.write_note(note, rel, "(archived)")
+                    self.act('%s "%s" %s in ClickUp', c.kind, c.name, "archived" if remote else "unarchived")
+                    new = {"l": remote, "r": remote}
+            elif push and c.can_push:
+                if c.kind == "list":
+                    try:
+                        self.client.request("PUT", f"list/{c.cid}", json={"archived": local})
+                        self.act('%s list "%s" in ClickUp', "archive" if local else "unarchive", c.name)
+                        new = {"l": local, "r": local}
+                    except ClickUpError as e:
+                        log.error('list "%s": could not change archived: %s', c.name, e)
+                        new = base
+                else:
+                    log.warning('%s "%s": ClickUp\'s API cannot archive %ss; change it in ClickUp', c.kind, c.name, c.kind)
+        extra["archived"] = new
+        self.db.update(c.kind, c.cid, extra=extra)
 
     def _sync_list_description(self, c: Container, pull: bool, push: bool) -> None:
         """List description <-> body of the list's folder note."""
@@ -393,7 +564,11 @@ class Engine:
 
     def _create_local_containers(self, tree: RemoteTree) -> None:
         """Directories created in the vault become folders/lists (and spaces, if allowed) in ClickUp."""
-        known_dirs = {c.rel for c in self.containers.values()}
+        # anything that is or was linked to ClickUp is not "new" (e.g. a list deleted in ClickUp
+        # whose folder is about to be removed, or one that is out of scope)
+        known_dirs = {c.rel for c in self.containers.values()} | set(self._dir_by_id.values())
+        for kind in ("space", "folder", "list"):
+            known_dirs |= {r.path for r in self.db.all(kind, include_deleted=True) if r.path}
         skip_names = {self.cfg.layout.attachments_dir, self.cfg.layout.docs_dir}
 
         def has_notes(d: Path) -> bool:
@@ -581,6 +756,7 @@ class Engine:
                     unlinked.append(nrel)
         # --- match remote -> local
         matched: dict[str, str] = {}
+        self._remote = remote
         new_remote: list[str] = []
         locally_deleted: list[str] = []
         unlinked_set = set(unlinked)
@@ -609,33 +785,28 @@ class Engine:
             else:
                 matched[tid] = rel
         orphans = local_by_id  # notes with a clickup_id that isn't in the remote snapshot
+        remote_deleted, moved_out = self._classify_orphans(orphans, remote, matched)
         for tid, rel in matched.items():
             self.id_to_rel[tid] = rel
         for tid, rel in orphans.items():
-            self.id_to_rel[tid] = rel
+            self.id_to_rel.setdefault(tid, rel)
 
-        # --- deletions (with safety valve)
-        remote_deleted, moved_out = self._classify_orphans(orphans, tree)
-        n_del = (len(locally_deleted) if self.cfg.deletions.vault_deleted != "ignore" else 0) + (
-            len(remote_deleted) if self.cfg.deletions.clickup_deleted != "ignore" else 0
-        )
-        allow_deletes = True
-        if n_del > self.cfg.deletions.max_per_pass and not self.confirm_deletions:
-            log.error(
-                "deletion hold: this pass would delete/archive %d items (max_per_pass=%d); nothing deleted. "
-                "POST /admin/confirm-deletions to proceed.",
-                n_del, self.cfg.deletions.max_per_pass,
-            )
-            self.deletion_hold = True
-            allow_deletes = False
-        else:
-            self.deletion_hold = False
-            self.confirm_deletions = False
-        if allow_deletes:
-            for tid in locally_deleted:
-                self._handle_local_delete(tid, remote[tid])
+        # --- deletions (planned together with structure deletions, behind the safety valve)
+        for tid in locally_deleted:
+            lst = self.containers[remote[tid]["list"]["id"]]
+            mode = self.cfg.deletions.vault_deleted
+            if not lst.can_push:
+                new_remote.append(tid)  # ClickUp is authoritative here: recreate the note
+            elif mode != "ignore" and push:
+                self._plan.append((1, f'{mode} task "{remote[tid]["name"]}"', lambda tid=tid: self._handle_local_delete(tid, remote[tid])))
+        if self.cfg.deletions.clickup_deleted != "ignore" and pull:
             for tid in remote_deleted:
-                self._handle_remote_delete(tid, orphans[tid])
+                lid = self._list_of_rel(orphans[tid])
+                c = self.containers.get(lid) if lid else None
+                if c is not None and not c.can_pull:
+                    continue
+                self._plan.append((1, f'delete note "{orphans[tid]}"', lambda tid=tid: self._handle_remote_delete(tid, orphans[tid])))
+        self._execute_plan()
         for tid in moved_out:
             rel = orphans[tid]
             log.warning("%s: task %s moved out of the synced lists; no longer syncing it", rel, tid)
@@ -691,9 +862,9 @@ class Engine:
             except ClickUpError as e:
                 log.warning("%s: could not refresh: %s", rel, e)
 
-    def _classify_orphans(self, orphans: dict[str, str], tree: RemoteTree) -> tuple[list[str], list[str]]:
+    def _classify_orphans(self, orphans: dict[str, str], remote: dict, matched: dict) -> tuple[list[str], list[str]]:
         deleted, moved_out = [], []
-        for tid, rel in orphans.items():
+        for tid, rel in list(orphans.items()):
             row = self.db.get("task", tid)
             if row and (row.extra or {}).get("out_of_scope"):
                 continue
@@ -712,13 +883,41 @@ class Engine:
                             self.writer.write_note(n, rel, "(unlink)")
                     continue
                 raise
-            if t.get("archived"):
-                deleted.append(tid)
-            elif (t.get("list") or {}).get("id") in self.containers:
-                tree.tasks[tid] = t  # visible after all (e.g. paging race)
+            if (t.get("list") or {}).get("id") in self.containers and (self.cfg.layout.include_archived or not t.get("archived")):
+                # visible after all (archived, or a paging race)
+                remote[tid] = t
+                if self._tree is not None:
+                    self._tree.tasks[tid] = t
+                matched[tid] = orphans.pop(tid)
+            elif t.get("archived"):
+                deleted.append(tid)  # archived tasks are not synced (include_archived: false)
             else:
                 moved_out.append(tid)
         return deleted, moved_out
+
+    def _execute_plan(self) -> None:
+        plan, self._plan = self._plan, []
+        if not plan:
+            self.deletion_hold = False
+            return
+        total = sum(w for w, _, _ in plan)
+        if total > self.cfg.deletions.max_per_pass and not self.confirm_deletions:
+            log.error(
+                "deletion hold: this pass would delete %d items (max_per_pass=%d): %s. Nothing was deleted. "
+                "Confirm with POST /admin/confirm-deletions (service) or --confirm-deletions (CLI).",
+                total, self.cfg.deletions.max_per_pass, "; ".join(d for _, d, _ in plan[:10]),
+            )
+            self.deletion_hold = True
+            return
+        self.deletion_hold = False
+        self.confirm_deletions = False
+        for _, desc, fn in plan:
+            try:
+                fn()
+            except ClickUpError as e:
+                log.error("%s failed: %s", desc, e)
+                self.stats["errors"] += 1
+        self.index = VaultIndex.scan(self.root)
 
     def _handle_local_delete(self, tid: str, task: dict) -> None:
         mode = self.cfg.deletions.vault_deleted
@@ -748,12 +947,18 @@ class Engine:
             dst = self.writer.trash(rel)
             self.act("move %s to %s: task %s was deleted in ClickUp", rel, dst, tid)
         else:
-            if not self.cfg.dry_run:
-                (self.root / rel).unlink(missing_ok=True)
+            self.writer.delete(rel)
+            att = self._att_dir(rel)
+            if (self.root / att).is_dir():
+                for p in sorted((self.root / att).rglob("*"), reverse=True):
+                    r = p.relative_to(self.root).as_posix()
+                    self.writer.rmdir(r) if p.is_dir() else self.writer.delete(r)
+                self.writer.rmdir(att)
+                self.writer.rmdir(str(Path(att).parent))
             self.act("delete %s: task %s was deleted in ClickUp", rel, tid)
         self.index.remove(rel)
         self.id_to_rel.pop(tid, None)
-        self.stats["notes trashed"] += 1
+        self.stats["notes trashed" if mode == "trash" else "notes deleted"] += 1
         if not self.cfg.dry_run:
             self.db.update("task", tid, deleted=True, path=None)
 
@@ -769,7 +974,7 @@ class Engine:
         stem = Path(rel).stem
         if stem != t["name"].strip():
             note.set("aliases", [t["name"].strip()])
-        props = {f: rc[f] for f in ("status", "priority", "assignees", "tags", "start", "due", "completed", "parent", "blocked_by", "blocking", "links")}
+        props = {f: rc[f] for f in ("status", "priority", "assignees", "tags", "start", "due", "completed", "parent", "blocked_by", "blocking", "links", "archived")}
         apply_to_note(note, props, ctx, space_status_map=smap)
         if t.get("date_created"):
             note.set(P["created"], DateStr(dt.datetime.fromtimestamp(int(t["date_created"]) / 1000, ctx.tz).strftime("%Y-%m-%d")))
@@ -1060,7 +1265,7 @@ class Engine:
                     self.stats["errors"] += 1
                 return None
 
-        simple = {k: v for k, v in changes.items() if k in ("name", "status", "priority", "start", "due", "description")}
+        simple = {k: v for k, v in changes.items() if k in ("name", "status", "priority", "start", "due", "description", "archived")}
         if simple:
             payload = remote_update_payload(simple, ctx, smap)
             if "status" in changes and not changes["status"]:
