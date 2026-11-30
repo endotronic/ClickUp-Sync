@@ -579,3 +579,16 @@ def test_hierarchy_indexes(env):
             assert (ix.parent / target).resolve().exists(), (ix, target)
     stats = e.run_pass()
     assert not stats, stats
+
+
+def test_default_mode_pull_only_for_all_spaces(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Read me")
+    e = make(default_mode="pull_only")
+    e.run_pass()
+    p = vault / "Home/Chores/Read me.md"
+    touch_later(p, read(p).replace("status: to do", "status: complete"))
+    (vault / "Home/Chores/New local.md").write_text("x\n")
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]

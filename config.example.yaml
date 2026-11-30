@@ -11,6 +11,7 @@ spaces: all
 #     mode: two_way
 #     folder: Home                 # directory name (defaults to the space name)
 #     status_map: {todo: "to do", doing: "in progress", done: complete}
+default_mode: two_way              # mode for every space when `spaces: all`; pull_only for a read-only start
 create_spaces: false               # create spaces for new top-level directories
 
 # Statuses are written verbatim unless mapped (vault value -> ClickUp status).

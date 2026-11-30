@@ -59,7 +59,7 @@ def sync_docs(engine: "Engine", pull: bool, push: bool) -> None:
     arch = cfg.layout.archive_dir
     by_container = {c.cid: c for c in engine.containers.values()}
     tree_tasks = engine._tree.tasks if engine._tree is not None else {}
-    ws_mode = cfg.workspace_docs if cfg.workspace_docs != "auto" else ("two_way" if cfg.spaces == "all" else "off")
+    ws_mode = cfg.workspace_docs if cfg.workspace_docs != "auto" else (cfg.default_mode if cfg.spaces == "all" else "off")
     remote_docs = []
     listings = [False, True] if cfg.layout.include_archived else [False]
     seen_docs: set[str] = set()

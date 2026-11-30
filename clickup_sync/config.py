@@ -75,6 +75,7 @@ class Config(BaseModel):
     workspace_id: str | None = None
     token: str | None = Field(default=None, exclude=True)
     spaces: list[SpaceConfig] | Literal["all"] = "all"
+    default_mode: Mode = "two_way"  # mode for spaces when `spaces: all` (and for workspace docs on "auto")
     create_spaces: bool = False  # create spaces in ClickUp for new top-level vault folders
     changes: ChangesConfig = ChangesConfig()
     deletions: DeletionConfig = DeletionConfig()
@@ -94,7 +95,7 @@ class Config(BaseModel):
 
     def space_for(self, space_id: str, name: str) -> SpaceConfig | None:
         if self.spaces == "all":
-            return SpaceConfig(id=space_id, name=name)
+            return SpaceConfig(id=space_id, name=name, mode=self.default_mode)
         for s in self.spaces:
             if s.id and str(s.id) == str(space_id):
                 return s
