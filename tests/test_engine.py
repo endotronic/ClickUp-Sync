@@ -522,3 +522,26 @@ def test_names_differing_only_in_case_do_not_collide(env):
     assert len(names) == len(set(names)), names
     docs = sorted(p.name.casefold() for p in (vault / "Home/Docs").iterdir())
     assert len(docs) == len(set(docs)) == 2, docs
+
+
+def test_index_nests_subtasks_of_tasks_from_other_lists(env):
+    fake, sid, lid, vault, make = env
+    other = fake.add_list(sid, "Projects")
+    p = fake.add_task(other, "Big project")
+    fake.add_task(other, "Step one", parent=p)
+    # the view of Chores also shows Big project (ClickUp "tasks in multiple lists")
+    real = fake.handler
+
+    def handler(req):
+        r = real(req)
+        if req.url.path.endswith(f"/view/v-{lid}/task"):
+            import httpx, json
+            d = json.loads(r.content)
+            d["tasks"].insert(0, fake._task_out(fake.tasks[p]))
+            return httpx.Response(200, json=d)
+        return r
+
+    fake.handler = handler
+    make().run_pass()
+    ix = read(vault / "Home/Chores/_INDEX.md")
+    assert "- [[Big project]]\n  - [[Step one]]" in ix

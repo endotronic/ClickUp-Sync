@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("clickup_sync")
 
 MARKER = "<!-- clickup-sync:"
-RENDER_VERSION = 2  # bump when the output format or selection changes, to regenerate every index
+RENDER_VERSION = 3  # bump when the output format or selection changes, to regenerate every index
 CLOSED_TYPES = ("closed", "done")
 
 
@@ -179,7 +179,8 @@ def sync_list_notes(engine: "Engine", tree: "RemoteTree") -> None:
             # Tasks can also appear in lists other than their home list, so any synced task counts.
             mine = tree.tasks
             ordered = [dict(t, name=mine[t["id"]]["name"]) for t in ordered if t["id"] in mine]
-        text = render(engine, c, ordered, tasks, view)
+        # subtasks come from every synced list: a task shown here may live in another list
+        text = render(engine, c, ordered, list(tree.tasks.values()), view)
         if text != current:
             engine.writer.write_bytes(rel, text.encode("utf-8"))
             engine.index.add(rel)
