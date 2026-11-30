@@ -1,0 +1,6 @@
+*
+!pyproject.toml
+!uv.lock
+!clickup_sync
+!README.md
+**/__pycache__

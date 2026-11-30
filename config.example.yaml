@@ -1,0 +1,47 @@
+# clickup-sync configuration. Secrets come from the environment:
+#   CLICKUP_API_KEY (or CLICKUP_TOKEN)   personal API token, pk_...
+vault_path: /vault                 # directory kept in sync (e.g. a folder inside an Obsidian vault)
+state_path: /data/state.sqlite
+# workspace_id: "1234567"          # needed only if the token can see several workspaces
+
+# Which spaces sync. "all", or a list. mode: two_way | pull_only | push_only
+spaces: all
+# spaces:
+#   - name: Home
+#     mode: two_way
+#     folder: Home                 # directory name (defaults to the space name)
+#     status_map: {todo: "to do", doing: "in progress", done: complete}
+create_spaces: false               # create spaces for new top-level directories
+
+# Statuses are written verbatim unless mapped (vault value -> ClickUp status).
+status_map: {}
+priority_map: {urgent: 1, high: 2, normal: 3, low: 4}
+
+layout:
+  folder_notes: true               # <Dir>/<Dir>.md carries ids for spaces, folders and lists
+  attachments_dir: _attachments
+  docs_dir: Docs
+  checklist_heading: Checklist
+  include_closed: true             # import closed tasks as notes
+  task_type: task                  # `type:` written on task notes (null to omit)
+
+docs: true
+attachments: true
+conflicts_simple: newest_wins      # newest_wins | vault_wins | clickup_wins
+
+changes:
+  watch: inotify                   # inotify | poll | off
+  debounce_seconds: 3
+  poll_seconds: 60                 # ClickUp polling for recently updated tasks
+  full_scan_minutes: 15            # full reconciliation (also detects deletions)
+  webhooks_enabled: false
+  # public_url: https://clickup-sync.example.net/webhook
+
+deletions:
+  vault_deleted: archive           # archive | delete | ignore
+  clickup_deleted: trash           # trash (-> .clickup-sync/trash/) | delete | ignore
+  max_per_pass: 5                  # safety valve
+
+dry_run: false
+log_level: INFO
+http_port: 8080

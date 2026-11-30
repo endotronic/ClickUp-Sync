@@ -1,0 +1,27 @@
+[project]
+name = "clickup-sync"
+version = "0.1.0"
+description = "Two-way sync between a ClickUp workspace and a directory of Markdown files"
+requires-python = ">=3.12"
+dependencies = [
+  "httpx>=0.27",
+  "ruamel.yaml>=0.18",
+  "pydantic>=2.7",
+  "watchdog>=4.0",
+  "starlette>=0.37",
+  "uvicorn>=0.30",
+]
+
+[project.scripts]
+clickup-sync = "clickup_sync.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+markers = ["live: hits the real ClickUp API (opt-in with -m live)"]
+addopts = "-m 'not live'"

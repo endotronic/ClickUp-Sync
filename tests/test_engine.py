@@ -1,0 +1,240 @@
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from clickup_sync.api.client import ClickUpClient
+from clickup_sync.config import Config, SpaceConfig
+from clickup_sync.engine import Engine
+from clickup_sync.state.db import StateDB
+
+from fake_clickup import TEAM, FakeClickUp
+
+
+@pytest.fixture
+def env(tmp_path):
+    fake = FakeClickUp()
+    sid = fake.add_space("Home")
+    lid = fake.add_list(sid, "Chores", content="List about chores")
+    vault = tmp_path / "vault"
+
+    def make(**cfg_kw):
+        cfg = Config(vault_path=vault, state_path=tmp_path / "state.sqlite", workspace_id=TEAM, timezone="UTC", **cfg_kw)
+        client = ClickUpClient("tok", transport=fake.transport(), dry_run=cfg.dry_run)
+        return Engine(cfg, client, StateDB(cfg.state_path))
+
+    return fake, sid, lid, vault, make
+
+
+def read(p: Path) -> str:
+    return p.read_text()
+
+
+def touch_later(p: Path, text: str) -> None:
+    p.write_text(text)
+    t = time.time() + 5
+    os.utime(p, (t, t))
+
+
+def test_import_and_idempotent(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Fix sink / drain", priority=2, markdown_content="Call the plumber.\n- ask about price", tags=["house"])
+    b = fake.add_task(lid, "Buy parts", parent=a)
+    fake.deps.append({"task_id": a, "depends_on": b})
+    e = make()
+    e.run_pass()
+    note = vault / "Home/Chores/Fix sink - drain.md"
+    assert note.exists()
+    text = read(note)
+    assert "aliases:\n  - Fix sink / drain" in text
+    assert "priority: high" in text
+    assert 'blocked_by:\n  - "[[Buy parts]]"' in text
+    assert "*   ask about price" in text
+    sub = read(vault / "Home/Chores/Buy parts.md")
+    assert 'parent: "[[Fix sink - drain]]"' in sub and 'blocking:\n  - "[[Fix sink - drain]]"' in sub
+    assert read(vault / "Home/Chores/Chores.md").endswith("List about chores\n")
+    # second pass: no writes in either direction
+    before = {p: p.read_bytes() for p in vault.rglob("*.md")}
+    n = len(fake.calls)
+    stats = e.run_pass()
+    assert {p: p.read_bytes() for p in vault.rglob("*.md")} == before
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+    assert not stats
+
+
+def test_local_edits_push(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Mow lawn")
+    b = fake.add_task(lid, "Get gas")
+    e = make()
+    e.run_pass()
+    p = vault / "Home/Chores/Mow lawn.md"
+    text = read(p)
+    text = text.replace("status: to do", "status: in progress")
+    text = text.replace("---\n", "---\n", 1).replace("clickup_id", 'due: 2026-12-15\ntags: [yard]\nblocked_by: ["[[Get gas]]"]\nclickup_id', 1)
+    text += "Use the new mower.\n\n## Checklist\n- [ ] edge\n- [x] bag\n"
+    touch_later(p, text)
+    e.run_pass()
+    t = fake.tasks[a]
+    assert t["status"]["status"] == "in progress"
+    assert [x["name"] for x in t["tags"]] == ["yard"]
+    assert t["due_date"] and not t.get("due_date_time")
+    assert {"task_id": a, "depends_on": b} in fake.deps
+    assert t["markdown_description"] == "Use the new mower."
+    items = [(i["name"], i["resolved"]) for i in t["checklists"][0]["items"]]
+    assert items == [("edge", False), ("bag", True)]
+    # the note is not rewritten by the push, and another pass is a no-op
+    assert read(p) == text
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+
+
+def test_remote_edits_pull_preserve_formatting(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Clean gutters")
+    e = make()
+    e.run_pass()
+    p = vault / "Home/Chores/Clean gutters.md"
+    custom = read(p).replace("type: task\n", "type: task\nmy_prop: keep me   # comment\n")
+    p.write_text(custom)
+    e.run_pass()
+    fake._apply(fake.tasks[a], {"status": "complete", "priority": 1})
+    e.run_pass()
+    text = read(p)
+    assert "my_prop: keep me   # comment" in text
+    assert "status: complete" in text and "priority: urgent" in text and "completed:" in text
+
+
+def test_both_sides_body_conflict(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Paint", markdown_content="Original")
+    e = make()
+    e.run_pass()
+    p = vault / "Home/Chores/Paint.md"
+    touch_later(p, read(p).replace("Original", "Local version"))
+    fake._apply(fake.tasks[a], {"markdown_content": "Remote version", "priority": 3})
+    e.run_pass()
+    text = read(p)
+    assert "Local version" in text and "> Remote version" in text and "sync_conflict: true" in text
+    assert "priority: normal" in text
+    assert fake.tasks[a]["markdown_description"] == "Remote version"
+    # user resolves
+    resolved = text.split("> [!warning]")[0].rstrip() + "\n"
+    resolved = resolved.replace("sync_conflict: true\n", "").replace("Local version", "Merged version")
+    touch_later(p, resolved)
+    e.run_pass()
+    assert fake.tasks[a]["markdown_description"] == "Merged version"
+
+
+def test_create_local_task_and_list(env):
+    fake, sid, lid, vault, make = env
+    e = make()
+    e.run_pass()
+    (vault / "Home/Chores/New thing.md").write_text("---\nstatus: to do\npriority: low\n---\nDo it.\n\n## Checklist\n- [ ] step\n")
+    (vault / "Home/Chores/Child.md").write_text('---\nparent: "[[New thing]]"\n---\n')
+    (vault / "Home/Garden").mkdir()
+    (vault / "Home/Garden/Plant tomatoes.md").write_text("---\ntags: [veg]\n---\n")
+    e.run_pass()
+    names = {t["name"]: t for t in fake.tasks.values()}
+    assert names["New thing"]["priority"]["priority"] == "low"
+    assert names["New thing"]["checklists"][0]["items"][0]["name"] == "step"
+    assert names["Child"]["parent"] == names["New thing"]["id"]
+    garden = [l for l in fake.lists.values() if l["name"] == "Garden"]
+    assert garden and names["Plant tomatoes"]["list"]["id"] == garden[0]["id"]
+    assert "clickup_id: " + names["New thing"]["id"] in read(vault / "Home/Chores/New thing.md")
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+
+
+def test_rename_remote_rewrites_links(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Old name")
+    e = make()
+    e.run_pass()
+    other = vault / "Home/Elsewhere.md"
+    other.write_text("See [[Old name]] and [[Old name|it]].\n")
+    fake._apply(fake.tasks[a], {"name": "New name"})
+    e.run_pass()
+    assert (vault / "Home/Chores/New name.md").exists()
+    assert not (vault / "Home/Chores/Old name.md").exists()
+    assert read(other) == "See [[New name]] and [[New name|it]].\n"
+
+
+def test_remote_delete_trashes(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Doomed")
+    e = make()
+    e.run_pass()
+    del fake.tasks[a]
+    e.run_pass()
+    assert not (vault / "Home/Chores/Doomed.md").exists()
+    assert (vault / ".clickup-sync/trash/Home/Chores/Doomed.md").exists()
+
+
+def test_deletion_hold(env):
+    fake, sid, lid, vault, make = env
+    ids = [fake.add_task(lid, f"T{i}") for i in range(8)]
+    e = make()
+    e.run_pass()
+    for i in ids:
+        del fake.tasks[i]
+    e.run_pass()
+    assert e.deletion_hold
+    assert len(list((vault / "Home/Chores").glob("T*.md"))) == 8
+
+
+def test_dry_run_changes_nothing(env):
+    fake, sid, lid, vault, make = env
+    fake.add_task(lid, "Something")
+    e = make(dry_run=True)
+    e.run_pass()
+    assert not vault.exists() or not list(vault.rglob("*.md"))
+    assert not [c for c in fake.calls if c[0] != "GET"]
+
+
+def test_pull_only_space_does_not_push(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Read only")
+    e = make(spaces=[SpaceConfig(name="Home", mode="pull_only")])
+    e.run_pass()
+    p = vault / "Home/Chores/Read only.md"
+    touch_later(p, read(p).replace("status: to do", "status: complete"))
+    (vault / "Home/Chores/Local only.md").write_text("hi\n")
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+    assert "status: to do" in read(p)
+
+
+def test_folders_and_moves(env):
+    fake, sid, lid, vault, make = env
+    fid = fake.add_folder(sid, "Projects")
+    plid = fake.add_list(sid, "Alpha", folder_id=fid)
+    a = fake.add_task(plid, "Design")
+    b = fake.add_task(lid, "Sweep")
+    e = make()
+    e.run_pass()
+    assert (vault / "Home/Projects/Projects.md").exists()
+    assert (vault / "Home/Projects/Alpha/Design.md").exists()
+    # local move -> remote move
+    (vault / "Home/Chores/Sweep.md").rename(vault / "Home/Projects/Alpha/Sweep.md")
+    e.run_pass()
+    assert fake.tasks[b]["list"]["id"] == plid
+    # remote move -> file move
+    fake.tasks[a]["list"] = {"id": lid}
+    fake.tasks[a]["date_updated"] = str(fake.tick())
+    e.run_pass()
+    assert (vault / "Home/Chores/Design.md").exists() and not (vault / "Home/Projects/Alpha/Design.md").exists()
+    # new local folder with a list inside
+    (vault / "Home/Ideas/Someday").mkdir(parents=True)
+    (vault / "Home/Ideas/Someday/Learn piano.md").write_text("x\n")
+    e.run_pass()
+    assert "Ideas" in [f["name"] for f in fake.folders.values()]
+    some = [l for l in fake.lists.values() if l["name"] == "Someday"][0]
+    assert some["folder"]["id"] in fake.folders
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]

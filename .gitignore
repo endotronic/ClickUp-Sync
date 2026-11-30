@@ -1,0 +1,11 @@
+*.env
+.env
+dev-vault/
+data/
+snapshots/
+*.sqlite
+__pycache__/
+.venv/
+.pytest_cache/
+svc-test/
+*.log

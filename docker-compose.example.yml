@@ -1,0 +1,17 @@
+services:
+  clickup-sync:
+    build: .
+    # image: ghcr.io/<you>/clickup-sync:latest
+    restart: unless-stopped
+    user: "1000:1000"           # match the owner of the vault files
+    environment:
+      CLICKUP_API_KEY: ${CLICKUP_API_KEY}
+      TZ: Etc/UTC                 # your timezone, e.g. Europe/Berlin
+    volumes:
+      - /path/to/vault/ClickUp:/vault   # the directory to keep in sync
+      - clickup-sync-data:/data          # state database
+      - ./config.yaml:/config/config.yaml:ro
+    ports:
+      - "8080:8080"
+volumes:
+  clickup-sync-data:
