@@ -28,7 +28,8 @@ class ChangesConfig(BaseModel):
     full_scan_minutes: float = 5.0
     poll_seconds: float = 60.0
     webhooks_enabled: bool = False
-    public_url: str | None = None
+    public_url: str | None = None  # what ClickUp POSTs to, e.g. https://sync.example.com/webhooks/clickup
+    webhook_path: str | None = None  # path the service listens on; defaults to public_url's path
 
 
 class DeletionConfig(BaseModel):

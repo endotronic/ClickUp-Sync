@@ -41,6 +41,9 @@ class Service:
         self.started = time.time()
         self.stop = threading.Event()
         self.webhook_secret: str | None = None
+        self.webhook_id: str | None = None
+        self.webhook_deliveries = 0
+        self.webhook_last: float = 0.0
         self.pass_count = 0
 
     # --------------------------------------------------------------- events
@@ -82,6 +85,10 @@ class Service:
         return tree
 
     def _full(self) -> None:
+        try:
+            self.setup_webhook()  # re-register if ClickUp suspended it or the state was lost
+        except ClickUpError as e:
+            log.error("webhook check failed: %s", e)
         tree = self.engine.fetch_tree()
         newest = max([int(t.get("date_updated") or 0) for t in tree.tasks.values()] or [0])
         self.engine.db.kv_set("remote_hwm", max(newest, self.engine.db.kv_get("remote_hwm", 0)))
@@ -194,8 +201,14 @@ class Service:
 
     # -------------------------------------------------------------- webhooks
     def setup_webhook(self) -> None:
+        """Make sure exactly one healthy ClickUp webhook points at public_url and we hold its secret.
+
+        Runs at start and on every full scan. Webhooks for our endpoint that we can't use (unknown
+        secret after a lost state DB, failing or suspended by ClickUp, or duplicates) are deleted and
+        one is registered afresh. Webhooks for other endpoints are never touched.
+        """
         ch = self.cfg.changes
-        if not ch.webhooks_enabled or not ch.public_url:
+        if not ch.webhooks_enabled or not ch.public_url or self.cfg.dry_run:
             return
         db = self.engine.db
         saved = db.kv_get("webhook") or {}
@@ -204,20 +217,31 @@ class Service:
         except ClickUpError as e:
             log.error("cannot list webhooks: %s", e)
             return
+        keep = None
         for w in existing:
-            if w.get("endpoint") == ch.public_url and w.get("id") == saved.get("id") and saved.get("secret"):
-                if (w.get("health") or {}).get("status") not in (None, "active"):
-                    log.warning("webhook %s health is %s; re-registering", w["id"], w.get("health"))
-                    self.client.request("DELETE", f"webhook/{w['id']}")
-                    break
-                self.webhook_secret = saved["secret"]
-                log.info("using webhook %s", w["id"])
-                return
+            if w.get("endpoint") != ch.public_url:
+                continue
+            status = (w.get("health") or {}).get("status")
+            usable = w.get("id") == saved.get("id") and saved.get("secret") and status in (None, "active")
+            if usable and keep is None:
+                keep = w
+                continue
+            reason = "duplicate" if usable else (f"health {status}" if status not in (None, "active") else "secret unknown")
+            log.warning("deleting webhook %s for %s (%s)", w.get("id"), ch.public_url, reason)
+            try:
+                self.client.request("DELETE", f"webhook/{w['id']}")
+            except ClickUpError as e:
+                log.error("cannot delete webhook %s: %s", w.get("id"), e)
+        if keep is not None:
+            self.webhook_secret = saved["secret"]
+            self.webhook_id = keep["id"]
+            return
         r = self.client.request("POST", f"team/{self.engine.team}/webhook", json={"endpoint": ch.public_url, "events": WEBHOOK_EVENTS})
         wh = r.get("webhook") or r
         self.webhook_secret = wh.get("secret")
-        db.kv_set("webhook", {"id": r.get("id") or wh.get("id"), "secret": self.webhook_secret})
-        log.info("registered webhook %s -> %s", r.get("id") or wh.get("id"), ch.public_url)
+        self.webhook_id = r.get("id") or wh.get("id")
+        db.kv_set("webhook", {"id": self.webhook_id, "secret": self.webhook_secret})
+        log.info("registered webhook %s -> %s", self.webhook_id, ch.public_url)
 
     def verify_signature(self, body: bytes, signature: str | None) -> bool:
         if not self.webhook_secret:
@@ -247,6 +271,12 @@ class Service:
             "last_stats": dict(e.stats),
             "recent": [{"t": int(t), "msg": m} for t, m in list(e.recent)[-50:]],
             "requests": self.client.request_count,
+            "webhook": {
+                "enabled": self.cfg.changes.webhooks_enabled,
+                "id": self.webhook_id,
+                "deliveries": self.webhook_deliveries,
+                "last_delivery": self.webhook_last or None,
+            },
         }
 
     def healthy(self) -> bool:
@@ -254,6 +284,18 @@ class Service:
             return False
         limit = max(self.cfg.changes.poll_seconds * 5, 600)
         return time.time() - (self.client.last_success or self.started) < limit
+
+
+def webhook_path(cfg: Config) -> str:
+    """Where deliveries are accepted: changes.webhook_path, else public_url's path, else /webhook."""
+    from urllib.parse import urlparse
+
+    ch = cfg.changes
+    if ch.webhook_path:
+        return ch.webhook_path
+    if ch.public_url and urlparse(ch.public_url).path not in ("", "/"):
+        return urlparse(ch.public_url).path
+    return "/webhook"
 
 
 def build_app(svc: Service):
@@ -297,6 +339,9 @@ def build_app(svc: Service):
         except ValueError:
             return PlainTextResponse("bad json", status_code=400)
         ev = data.get("event", "")
+        svc.webhook_deliveries += 1
+        svc.webhook_last = time.time()
+        log.debug("webhook %s %s", ev, data.get("task_id") or "")
         if ev.startswith("task"):
             svc.notify_remote(data.get("task_id"))
         else:
@@ -320,7 +365,7 @@ def build_app(svc: Service):
         routes=[
             Route("/healthz", healthz),
             Route("/status", status),
-            Route("/webhook", webhook, methods=["POST"]),
+            Route(webhook_path(svc.cfg), webhook, methods=["POST"]),
             Route("/admin/resync", resync, methods=["POST"]),
             Route("/admin/confirm-deletions", confirm, methods=["POST"]),
         ]

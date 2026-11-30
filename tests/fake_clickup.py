@@ -32,6 +32,7 @@ class FakeClickUp:
         self.calls: list[tuple[str, str]] = []
         self.deleted_lists: dict[str, dict] = {}
         self.grouping = "status"
+        self.webhooks: dict[str, dict] = {}
         self.docs: dict[str, dict] = {}
         self.pages: dict[str, dict] = {}
         self.statuses = [
@@ -223,6 +224,16 @@ class FakeClickUp:
                 del coll[m2.group(2)]
                 return ok({})
             return ok(coll[m2.group(2)])
+        if p == f"team/{TEAM}/webhook":
+            if method == "POST":
+                wid = "w" + self.nid()
+                w = {"id": wid, "endpoint": body["endpoint"], "events": body["events"], "health": {"status": "active", "fail_count": 0}, "secret": "sec-" + wid}
+                self.webhooks[wid] = w
+                return ok({"id": wid, "webhook": w})
+            return ok({"webhooks": [{k: v for k, v in w.items() if k != "secret"} for w in self.webhooks.values()]})
+        if m2 := re.match(r"webhook/([^/]+)$", p):
+            self.webhooks.pop(m2.group(1), None)
+            return ok({})
         if p == f"team/{TEAM}/task":
             gt = int(q.get("date_updated_gt") or 0)
             ts = [self._task_out(t) for t in self.tasks.values() if int(t["date_updated"]) > gt and bool(t["archived"]) == arch]

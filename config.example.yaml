@@ -43,7 +43,8 @@ changes:
   poll_seconds: 60                 # ClickUp polling for recently updated tasks
   full_scan_minutes: 15            # full reconciliation (also detects deletions)
   webhooks_enabled: false
-  # public_url: https://clickup-sync.example.net/webhook
+  # public_url: https://sync.example.com/webhooks/clickup   # what ClickUp POSTs to (HTTPS, public)
+  # webhook_path: /webhooks/clickup                         # where the service listens (default: public_url's path)
 
 # Closing/archiving is the soft delete (synced as properties); deletion is real on both sides.
 deletions:

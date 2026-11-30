@@ -251,7 +251,7 @@ The service learns about changes from these sources:
 - **A file watcher.** It uses inotify, or polling for network and bind mounts where inotify is unreliable, and waits until a burst of saves has settled.
 - **ClickUp polling** for recently updated tasks, every `poll_seconds`. This costs 1–2 requests.
 - **A full reconciliation** every `full_scan_minutes`, which also notices deletions made in ClickUp.
-- **ClickUp webhooks**, optional. They need a public HTTPS URL.
+- **ClickUp webhooks**, optional. They need a public HTTPS URL (`changes.public_url`). The service registers one workspace webhook for that URL and keeps its secret in the state database. On every full scan it checks the registration's health with ClickUp. It replaces a webhook ClickUp has suspended, or one whose secret was lost with the state database. It never touches webhooks for other URLs. Deliveries trigger an immediate targeted pass, including for deletions, and polling continues as a fallback.
 
 One worker applies changes in order, so the watcher and ClickUp never race over the same note. The service's own writes are recognized by their content, so they don't trigger another round of changes.
 
@@ -261,7 +261,7 @@ HTTP endpoints:
 |---|---|
 | `GET /healthz` | 200 when the last pass succeeded and ClickUp answered recently |
 | `GET /status` | last passes, queue depth, recent actions, open conflicts, deletion hold. JSON, or text in a browser. |
-| `POST /webhook` | ClickUp webhook deliveries (signature-checked) |
+| `POST /webhook` (or `webhook_path`) | ClickUp webhook deliveries, checked against `X-Signature` |
 | `POST /admin/resync` | queue a full reconciliation; private addresses only |
 | `POST /admin/confirm-deletions` | release the deletion hold; private addresses only |
 

@@ -72,3 +72,56 @@ def test_deleting_a_list_folder_does_not_churn_between_full_scans(tmp_path):
     svc.engine.run_pass(tree=svc._incremental_tree(set()))
     assert not (tmp_path / "v/S/L").exists()
     assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+
+
+def _webhook_service(tmp_path, url="https://sync.example.com/webhooks/clickup"):
+    fake, tid, svc = make_service(tmp_path)
+    svc.cfg.changes.webhooks_enabled = True
+    svc.cfg.changes.public_url = url
+    return fake, tid, svc
+
+
+def test_webhook_registration_lifecycle(tmp_path):
+    fake, tid, svc = _webhook_service(tmp_path)
+    fake.webhooks["other"] = {"id": "other", "endpoint": "https://elsewhere.example/hook", "events": ["*"], "health": {"status": "active"}}
+    svc.setup_webhook()
+    mine = [w for w in fake.webhooks.values() if w["endpoint"] == svc.cfg.changes.public_url]
+    assert len(mine) == 1 and svc.webhook_secret == mine[0]["secret"]
+    first = mine[0]["id"]
+    # restart: reuses it
+    svc.setup_webhook()
+    assert [w["id"] for w in fake.webhooks.values() if w["endpoint"] == svc.cfg.changes.public_url] == [first]
+    # ClickUp suspends it -> replaced
+    fake.webhooks[first]["health"] = {"status": "suspended", "fail_count": 100}
+    svc.setup_webhook()
+    mine = [w for w in fake.webhooks.values() if w["endpoint"] == svc.cfg.changes.public_url]
+    assert len(mine) == 1 and mine[0]["id"] != first
+    # state lost (secret unknown) -> replaced, not duplicated
+    svc.engine.db.kv_set("webhook", {})
+    svc.setup_webhook()
+    assert len([w for w in fake.webhooks.values() if w["endpoint"] == svc.cfg.changes.public_url]) == 1
+    # never touches other endpoints
+    assert "other" in fake.webhooks
+
+
+def test_webhook_path_and_delivery(tmp_path):
+    fake, tid, svc = _webhook_service(tmp_path)
+    svc.setup_webhook()
+    app = TestClient(build_app(svc))
+    body = json.dumps({"event": "taskStatusUpdated", "task_id": tid, "webhook_id": svc.webhook_id}).encode()
+    sig = hmac.new(svc.webhook_secret.encode(), body, hashlib.sha256).hexdigest()
+    assert app.post("/webhook", content=body, headers={"X-Signature": sig}).status_code in (404, 405)
+    assert app.post("/webhooks/clickup", content=body, headers={"X-Signature": sig}).status_code == 200
+    assert svc.q.get_nowait() == ("remote", tid)
+    st = app.get("/status", params={"format": "json"}).json()["webhook"]
+    assert st["deliveries"] == 1 and st["id"] == svc.webhook_id
+
+
+def test_webhook_delete_event_removes_note(tmp_path):
+    fake, tid, svc = make_service(tmp_path)
+    svc._full()
+    note = tmp_path / "v/S/L/T.md"
+    assert note.exists()
+    del fake.tasks[tid]
+    svc.engine.run_pass(tree=svc._incremental_tree({tid}))
+    assert not note.exists()
