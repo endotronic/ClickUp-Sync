@@ -31,6 +31,7 @@ class FakeClickUp:
         self.links: set[frozenset] = set()
         self.calls: list[tuple[str, str]] = []
         self.deleted_lists: dict[str, dict] = {}
+        self.grouping = "status"
         self.statuses = [
             {"status": "to do", "type": "open", "orderindex": 0},
             {"status": "in progress", "type": "custom", "orderindex": 1},
@@ -81,6 +82,7 @@ class FakeClickUp:
             "checklists": [],
             "attachments": [],
             "archived": False,
+            "orderindex": str(len(self.tasks)),
             "url": f"https://app.clickup.com/t/{tid}",
         }
         self._apply(self.tasks[tid], kw)
@@ -232,6 +234,15 @@ class FakeClickUp:
                 if "name" in body:
                     l["name"] = body["name"]
             return ok(l)
+        if m2 := re.match(r"list/([^/]+)/view$", p):
+            v = {"id": f"v-{m2.group(1)}", "name": "List", "type": "list", "grouping": {"field": self.grouping, "dir": 1, "ignore": False}, "settings": {"show_subtasks": 1, "show_closed_subtasks": False}}
+            return ok({"required_views": {"list": v}, "views": []})
+        if m2 := re.match(r"view/v-([^/]+)/task$", p):
+            lid = m2.group(1)
+            order = {s["status"]: i for i, s in enumerate(self.statuses)}
+            ts = [t for t in self.tasks.values() if t["list"]["id"] == lid and not t["archived"] and not t["parent"] and t["status"]["type"] != "closed"]
+            ts.sort(key=lambda t: (order[t["status"]["status"]] if self.grouping == "status" else 0, float(t["orderindex"])))
+            return ok({"tasks": [self._task_out(t) for t in ts], "last_page": True})
         if m2 := re.match(r"list/([^/]+)/task$", p):
             lid = m2.group(1)
             if method == "POST":

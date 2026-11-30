@@ -39,6 +39,8 @@ from .vault import VaultIndex, VaultWriter
 log = logging.getLogger("clickup_sync")
 
 TASK_FIELDS = MERGE_FIELDS + ["list"]
+# Bump when the on-disk representation changes: the next pass revisits every note once.
+LAYOUT_VERSION = 2
 BODY_CONFLICT_SENTINEL = "\0unresolved-conflict"
 
 
@@ -103,6 +105,9 @@ class Engine:
         self._members_loaded = False
         self._current_dir: str | None = None
         self._tree: RemoteTree | None = None
+        self._migrating = False
+        self._person_by_id: dict[str, str] = {}
+        self._person_stems: dict[str, str] = {}
         self._plan: list[tuple[int, str, Any]] = []  # (weight, description, action) deletions
         self._dir_by_id: dict[tuple[str, str], str] = {}
         self._touched: set[str] = set()  # other ends of relations changed in this pass
@@ -135,6 +140,9 @@ class Engine:
             log.warning("could not list members: %s", e)
         self.ctx.id_for_stem = self._id_for_stem
         self.ctx.stem_for_id = self._stem_for_id
+        if self.cfg.layout.assignee_links:
+            self.ctx.person_link = self._person_link
+            self.ctx.person_id = self._person_id
         self._members_loaded = True
 
     def _id_for_stem(self, stem: str) -> str | None:
@@ -157,6 +165,62 @@ class Engine:
     def _stem_for_id(self, tid: str) -> str | None:
         rel = self.id_to_rel.get(tid)
         return Path(rel).stem if rel else None
+
+    # ---------------------------------------------------------------- people
+    def _load_people(self) -> None:
+        """Person notes: top-level notes and notes in people_dir, matched by clickup_user_id or name."""
+        self._person_by_id: dict[str, str] = {}
+        self._person_stems: dict[str, str] = {}  # casefolded stem -> stem
+        if not self.cfg.layout.assignee_links:
+            return
+        pdir = self.cfg.layout.people_dir
+        for rel in self.index.notes:
+            p = Path(rel)
+            if p.parent.as_posix() not in (".", pdir):
+                continue
+            n = self.index.note(rel)
+            if n is None:
+                continue
+            uid = n.get("clickup_user_id")
+            if uid:
+                self._person_by_id.setdefault(str(uid), p.stem)
+            self._person_stems.setdefault(p.stem.casefold(), p.stem)
+
+    def _person_id(self, name: str) -> str | None:
+        key = name.casefold()
+        for uid, stem in self._person_by_id.items():
+            if stem.casefold() == key:
+                return uid
+        return self.ctx.members_by_name.get(key)
+
+    def _person_link(self, username: str) -> str:
+        mid = self.ctx.members_by_name.get(username.casefold())
+        if not mid:
+            return username  # not a workspace member: leave the plain name
+        stem = self._person_by_id.get(mid)
+        if stem is None:
+            existing = self._person_stems.get(sanitize(username).casefold())
+            if existing and self._person_id(existing) in (None, mid):
+                stem = existing
+                self._person_by_id[mid] = stem
+        if stem is None:
+            stem = sanitize(username)
+            if self.index.stem_taken(stem):
+                stem = f"{stem} (person)"
+            rel = f"{self.cfg.layout.people_dir}/{stem}.md"
+            note = Note.new(Path(rel))
+            if self.cfg.layout.person_type:
+                note.set("type", self.cfg.layout.person_type)
+            if stem != username:
+                note.set("aliases", [username])
+            note.set("clickup_user_id", mid)
+            self.writer.write_note(note, rel, "(person)")
+            self.index.add(rel)
+            self.index._cache[rel] = note
+            self._person_by_id[mid] = stem
+            self._person_stems[stem.casefold()] = stem
+            self.act('create person note "%s"', rel)
+        return f"[[{stem}]]"
 
     def _space_map(self, c: Container | None) -> dict | None:
         if c and c.sc.status_map is not None:
@@ -210,6 +274,8 @@ class Engine:
             self.index = VaultIndex.scan(self.root)
             self.id_to_rel = {}
             self.writer.mkdir("")
+            self._migrating = self.db.kv_get("layout_version") != LAYOUT_VERSION
+            self._load_people()
             if docs is None:
                 docs = tree is None
             if tree is None:
@@ -222,6 +288,15 @@ class Engine:
             )
             self._sync_structure(tree, pull, push)
             self._sync_tasks(tree, pull, push)
+            if pull:
+                from .listnote import sync_list_notes
+
+                sync_list_notes(self, tree)
+            # empty archive folders serve no purpose
+            if self.root.is_dir():
+                for d in sorted(self.root.rglob(self.cfg.layout.archive_dir), reverse=True):
+                    if d.is_dir() and not any(d.iterdir()):
+                        self.writer.rmdir(d.relative_to(self.root).as_posix())
             if self.cfg.docs and docs:
                 try:
                     from .docs import sync_docs
@@ -231,6 +306,8 @@ class Engine:
                     log.warning("docs sync skipped: %s", e)
             self.last_pass = time.time()
             self.db.kv_set("last_full_pass", int(self.last_pass * 1000))
+            if self._migrating and not self.stats.get("errors"):
+                self.db.kv_set("layout_version", LAYOUT_VERSION)
             summary = ", ".join(f"{k} {v}" for k, v in sorted(self.stats.items())) or "no changes"
             log.info("pass complete in %.1fs: %s", time.time() - t0, summary)
             return self.stats
@@ -325,7 +402,6 @@ class Engine:
         self.containers = {}
         self.dir_to_list = {}
         self._build_dir_index()
-        moved = False
         for kind, items in (("space", tree.spaces), ("folder", tree.folders), ("list", tree.lists)):
             for cid, obj in items.items():
                 if kind == "space":
@@ -349,18 +425,17 @@ class Engine:
                             continue
                     if not (pull and c.can_pull):
                         continue
-                    rel = self._unique_dir(parent_rel, dir_name)
+                    rel = self._unique_dir(self._arch_parent(parent_rel) if c.archived else parent_rel, dir_name)
                     c.rel = rel
                     self.writer.mkdir(rel)
                     self.act('create folder "%s" for %s "%s"', rel, kind, obj["name"])
-                elif kind != "space" and Path(rel).parent.as_posix() != (parent_rel or "."):
+                elif kind != "space" and self._logical_parent(rel) != parent_rel:
                     prev_parent = (row.extra or {}).get("parent") if row else None
                     if prev_parent and prev_parent != parent.cid and pull and c.can_pull:
-                        new_rel = self._unique_dir(parent_rel, dir_name)
-                        self.writer.move(rel, new_rel)
+                        new_rel = self._unique_dir(self._arch_parent(parent_rel) if self._in_archive_dir(rel) else parent_rel, dir_name)
+                        self._move_dir(rel, new_rel)
                         self.act('move "%s" -> "%s" (%s moved in ClickUp)', rel, new_rel, kind)
                         rel = c.rel = new_rel
-                        moved = True
                     elif not prev_parent or prev_parent == parent.cid:
                         log.info('%s "%s" is at %s locally; ClickUp has it under "%s" (moving %ss via the API is not supported)', kind, obj["name"], rel, parent.name, kind)
                 self.containers[cid] = c
@@ -370,11 +445,13 @@ class Engine:
                 extra.update(name=obj["name"], parent=parent.cid if parent else None)
                 self.db.update(kind, cid, path=rel, deleted=False, extra=extra)
                 self._ensure_folder_note(c)
-                self._sync_container_archived(c, pull, push)
-                if kind == "list":
-                    self._sync_list_description(c, pull, push)
-        if moved:
-            self.index = VaultIndex.scan(self.root)
+                new_rel = self._sync_container_archived(c, pull, push)
+                if new_rel != c.rel:
+                    if kind == "list":
+                        del self.dir_to_list[c.rel]
+                        self.dir_to_list[new_rel] = cid
+                    c.rel = new_rel
+                    self.db.update(kind, cid, path=new_rel)
         self._plan_remote_container_deletes(tree, pull)
         if push:
             self._create_local_containers(tree)
@@ -480,87 +557,78 @@ class Engine:
         if kept:
             log.warning("kept unsynced files under %s: %s", rel, kept[:10])
 
-    def _sync_container_archived(self, c: Container, pull: bool, push: bool) -> None:
-        """`archived: true` on the folder note <-> archived in ClickUp (lists both ways; spaces and folders pull only)."""
-        if not self.cfg.layout.folder_notes:
-            return
-        rel = self._folder_note_rel(c.rel)
-        note = self.index.note(rel) if rel in self.index.notes else None
-        if note is None:
-            return
-        local, remote = bool(note.get("archived")), c.archived
+    # ----------------------------------------------------------- archive dirs
+    def _in_archive_dir(self, rel: str) -> bool:
+        return Path(rel).parent.name == self.cfg.layout.archive_dir
+
+    def _logical_parent(self, rel: str) -> str:
+        """Parent directory, skipping an archive folder."""
+        p = Path(rel).parent
+        if p.name == self.cfg.layout.archive_dir:
+            p = p.parent
+        s = p.as_posix()
+        return "" if s == "." else s
+
+    def _arch_parent(self, parent_rel: str) -> str:
+        return f"{parent_rel}/{self.cfg.layout.archive_dir}" if parent_rel else self.cfg.layout.archive_dir
+
+    def _move_dir(self, src: str, dst: str) -> None:
+        self.writer.move(src, dst)
+        if not self.cfg.dry_run:
+            if Path(src).parent.name == self.cfg.layout.archive_dir:
+                self.writer.rmdir(str(Path(src).parent))  # drop an archive folder left empty
+            # paths below the moved directory changed
+            self.index = VaultIndex.scan(self.root)
+            self._build_dir_index()
+            for c in self.containers.values():
+                if c.rel == src or c.rel.startswith(src + "/"):
+                    old = c.rel
+                    c.rel = dst + c.rel[len(src):]
+                    if c.kind == "list":
+                        self.dir_to_list.pop(old, None)
+                        self.dir_to_list[c.rel] = c.cid
+                    self.db.update(c.kind, c.cid, path=c.rel)
+
+    def _sync_container_archived(self, c: Container, pull: bool, push: bool) -> str:
+        """Archived <-> the container's directory sits in its parent's archive folder.
+        Lists sync both ways; ClickUp's API cannot archive spaces or folders, so those only follow
+        ClickUp. Returns the container's (possibly new) directory."""
+        rel = c.rel
+        fn = self._folder_note_rel(rel)
+        note = self.index.note(fn) if fn in self.index.notes else None
+        legacy = note is not None and note.get("archived") is True
+        local, remote = self._in_archive_dir(rel) or legacy, c.archived
         row = self.db.get(c.kind, c.cid)
         extra = dict(row.extra) if row else {}
         base = extra.get("archived") or {"l": remote, "r": remote}
         lchg, rchg = local != base["l"], remote != base["r"]
-        new = {"l": local, "r": remote}
+        final = local
         if local != remote:
-            if rchg or not lchg:
-                if pull and c.can_pull:
-                    if remote:
-                        note.set("archived", True)
-                    else:
-                        note.delete("archived")
-                    self.writer.write_note(note, rel, "(archived)")
-                    self.act('%s "%s" %s in ClickUp', c.kind, c.name, "archived" if remote else "unarchived")
-                    new = {"l": remote, "r": remote}
-            elif push and c.can_push:
-                if c.kind == "list":
-                    try:
-                        self.client.request("PUT", f"list/{c.cid}", json={"archived": local})
-                        self.act('%s list "%s" in ClickUp', "archive" if local else "unarchive", c.name)
-                        new = {"l": local, "r": local}
-                    except ClickUpError as e:
-                        log.error('list "%s": could not change archived: %s', c.name, e)
-                        new = base
-                else:
-                    log.warning('%s "%s": ClickUp\'s API cannot archive %ss; change it in ClickUp', c.kind, c.name, c.kind)
-        extra["archived"] = new
+            if (rchg or not lchg) and pull and c.can_pull:
+                final = remote
+                self.act('%s "%s" was %s in ClickUp', c.kind, c.name, "archived" if remote else "unarchived")
+            elif lchg and push and c.can_push and c.kind == "list":
+                try:
+                    self.client.request("PUT", f"list/{c.cid}", json={"archived": local})
+                    self.act('%s list "%s" in ClickUp', "archive" if local else "unarchive", c.name)
+                    c.obj["archived"] = local
+                except ClickUpError as e:
+                    log.error('list "%s": could not change archived: %s', c.name, e)
+            elif lchg and c.kind != "list":
+                log.warning('%s "%s": ClickUp\'s API cannot archive %ss; change it in ClickUp', c.kind, c.name, c.kind)
+        if legacy and note is not None:
+            note.delete("archived")
+            self.writer.write_note(note, fn, "(archived is now the folder location)")
+        want_parent = self._arch_parent(self._logical_parent(rel)) if final else self._logical_parent(rel)
+        cur_parent = Path(rel).parent.as_posix()
+        if (cur_parent if cur_parent != "." else "") != want_parent:
+            new_rel = self._unique_dir(want_parent, Path(rel).name)
+            self._move_dir(rel, new_rel)
+            self.act('move "%s" -> "%s"', rel, new_rel)
+            rel = new_rel
+        extra["archived"] = {"l": final, "r": bool(c.obj.get("archived"))}
         self.db.update(c.kind, c.cid, extra=extra)
-
-    def _sync_list_description(self, c: Container, pull: bool, push: bool) -> None:
-        """List description <-> body of the list's folder note."""
-        if not self.cfg.layout.folder_notes:
-            return
-        rel = self._folder_note_rel(c.rel)
-        note = self.index.note(rel) if rel in self.index.notes else None
-        if note is None:
-            return
-        remote = normalize_md(c.obj.get("content") or "")
-        local = normalize_md(note.body)
-        row = self.db.get("list", c.cid)
-        base = (row.extra or {}).get("desc") if row else None
-        if base is None:
-            if local == remote or not local:
-                base = {"l": local, "r": local}  # first sync: the side with content wins
-            elif not remote:
-                base = {"l": remote, "r": remote}
-        lchg = base is None or local != base["l"]
-        rchg = base is None or remote != base["r"]
-        new_base = {"l": local, "r": remote}
-        if base is None and local and remote and local != remote:
-            log.warning("list %r: description differs on both sides with no history; keeping both as is", c.name)
-        elif rchg and not lchg and pull and c.can_pull and local != remote:
-            note.body = remote + "\n" if remote else ""
-            self.writer.write_note(note, rel, "(list description)")
-            self.act('update description of list "%s" from ClickUp', c.name)
-            new_base = {"l": normalize_md(note.body), "r": remote}
-        elif lchg and not rchg and push and c.can_push and local != remote:
-            try:
-                self.client.request("PUT", f"list/{c.cid}", json={"name": c.obj["name"], "markdown_content": local})
-                self.act('update description of list "%s" in ClickUp', c.name)
-                fresh = self.client.list(c.cid) if not self.cfg.dry_run else {"content": local}
-                new_base = {"l": local, "r": normalize_md(fresh.get("content") or "")}
-            except ClickUpError as e:
-                log.error("list %s description push failed: %s", c.name, e)
-                new_base = base or new_base
-        elif lchg and rchg and local != remote and base is not None:
-            log.warning("list %r: description changed on both sides; keeping local, not pushing", c.name)
-            new_base = base
-        row = self.db.get("list", c.cid)
-        extra = dict(row.extra) if row else {}
-        extra["desc"] = new_base
-        self.db.update("list", c.cid, extra=extra)
+        return rel
 
     def _create_local_containers(self, tree: RemoteTree) -> None:
         """Directories created in the vault become folders/lists (and spaces, if allowed) in ClickUp."""
@@ -569,7 +637,7 @@ class Engine:
         known_dirs = {c.rel for c in self.containers.values()} | set(self._dir_by_id.values())
         for kind in ("space", "folder", "list"):
             known_dirs |= {r.path for r in self.db.all(kind, include_deleted=True) if r.path}
-        skip_names = {self.cfg.layout.attachments_dir, self.cfg.layout.docs_dir}
+        skip_names = {self.cfg.layout.attachments_dir, self.cfg.layout.docs_dir, self.cfg.layout.archive_dir, self.cfg.layout.people_dir}
 
         def has_notes(d: Path) -> bool:
             return any(p.suffix == ".md" for p in d.iterdir() if p.is_file())
@@ -673,13 +741,9 @@ class Engine:
 
     def _create_list(self, parent: Container, rel: str) -> None:
         name = self._title_for_dir(rel)
-        fn = self._folder_note_rel(rel)
-        n = self.index.note(fn) if fn in self.index.notes else None
-        desc = normalize_md(n.body) if n is not None else ""
+        desc = ""  # the list note's body is generated, so it is never pushed as a description
         path = f"folder/{parent.cid}/list" if parent.kind == "folder" else f"space/{parent.cid}/list"
         payload: dict[str, Any] = {"name": name}
-        if desc:
-            payload["markdown_content"] = desc
         try:
             l = self.client.request("POST", path, json=payload)
         except ClickUpError as e:
@@ -823,7 +887,7 @@ class Engine:
                 if not self.cfg.layout.include_closed and (t.get("status") or {}).get("type") in ("closed", "done"):
                     continue
                 stem = self._unique_stem(t["name"], lst.name, tid)
-                rel = f"{lst.rel}/{stem}.md"
+                rel = f"{self._arch_parent(lst.rel) if t.get('archived') else lst.rel}/{stem}.md"
                 self.index.add(rel)
                 planned[tid] = rel
                 self.id_to_rel[tid] = rel
@@ -932,6 +996,8 @@ class Engine:
             self.client.request("DELETE", f"task/{tid}")
             self.act('delete task "%s" (%s): note was deleted', task["name"], tid)
         self.stats["tasks archived" if mode == "archive" else "tasks deleted"] += 1
+        if self._tree is not None and mode == "delete":
+            self._tree.tasks.pop(tid, None)
         if not self.cfg.dry_run:
             self.db.update("task", tid, deleted=True)
 
@@ -958,6 +1024,8 @@ class Engine:
             self.act("delete %s: task %s was deleted in ClickUp", rel, tid)
         self.index.remove(rel)
         self.id_to_rel.pop(tid, None)
+        if self._tree is not None:
+            self._tree.tasks.pop(tid, None)
         self.stats["notes trashed" if mode == "trash" else "notes deleted"] += 1
         if not self.cfg.dry_run:
             self.db.update("task", tid, deleted=True, path=None)
@@ -1011,6 +1079,7 @@ class Engine:
             lc = local_canon(note, self.ctx, names, self._space_map(c))
         finally:
             self._current_dir = None
+        lc["archived"] = self._in_archive_dir(rel) or lc["archived"]  # location; property is legacy
         lc["list"] = lid
         return lc
 
@@ -1142,6 +1211,7 @@ class Engine:
             and not row.deleted
             and row.path == rel
             and row.file_hash == note.raw_hash
+            and not self._migrating
             and all(rc.get(f) == row.base.get(f, {}).get("r") for f in TASK_FIELDS)
             and ("attachments" not in t or set((row.extra or {}).get("attachments", {})) == {a["id"] for a in t.get("attachments") or []})
         ):
@@ -1181,6 +1251,8 @@ class Engine:
             failed = self._push_task(tid, t, rc, res.push, smap, rel)
             if not self.cfg.dry_run:
                 fresh = self.client.task(tid)
+                if self._tree is not None:
+                    self._tree.tasks[tid] = fresh
         # ---- pull
         pull_changes = dict(res.pull)
         for f in PULL_ONLY:
@@ -1193,6 +1265,26 @@ class Engine:
                 rel = self._rename_note(tid, rel, note, pull_changes["name"], lst.name)
             if "list" in pull_changes:
                 rel = self._move_note(tid, rel, note, pull_changes["list"])
+        # assignees written as plain names (older layout, or typed by hand) become person links
+        if self.cfg.layout.assignee_links and "assignees" not in pull_changes:
+            raw = note.get(P["assignees"])
+            if isinstance(raw, list) and raw:
+                from .naming import parse_link as _pl
+
+                new_raw = []
+                for v in raw:
+                    pl = _pl(v)
+                    name = pl[1] if pl and pl[0] == "name" else str(v)
+                    mid = self._person_id(name)
+                    new_raw.append(v if (pl and pl[0] == "name") or not mid else self._person_link(self.ctx.members_by_id.get(mid, name)))
+                if new_raw != raw:
+                    changed |= note.set(P["assignees"], new_raw)
+        want_arch = res.merged.get("archived")
+        if want_arch is not None and (pull and lst.can_pull or want_arch == lc["archived"]):
+            if note.delete(P["archived"]):
+                changed = True
+            if self._in_archive_dir(rel) != bool(want_arch):
+                rel = self._relocate_note(tid, rel, note, archived=bool(want_arch))
         for cf in res.conflicts:
             if cf.field == "description":
                 stamp = dt.datetime.fromtimestamp(r_updated / 1000, ctx.tz).strftime("%Y-%m-%d %H:%M")
@@ -1416,13 +1508,14 @@ class Engine:
         c = self.containers.get(list_id)
         if c is None:
             return rel
-        new_rel = f"{c.rel}/{Path(rel).name}"
+        target_dir = self._arch_parent(c.rel) if self._in_archive_dir(rel) else c.rel
+        new_rel = f"{target_dir}/{Path(rel).name}"
         if new_rel == rel:
             return rel
+        att_old = self._att_dir(rel)
         self.writer.write_note(note, rel, "(before move)")
         self.writer.move(rel, new_rel)
         stem = Path(rel).stem
-        att_old = f"{Path(rel).parent.as_posix()}/{self.cfg.layout.attachments_dir}/{stem}"
         if (self.root / att_old).is_dir():
             self.writer.move(att_old, f"{c.rel}/{self.cfg.layout.attachments_dir}/{stem}")
             self._rewrite_attachment_props(note, att_old, f"{c.rel}/{self.cfg.layout.attachments_dir}/{stem}")
@@ -1455,10 +1548,34 @@ class Engine:
 
     # ------------------------------------------------------------ attachments
     def _att_dir(self, rel: str) -> str:
-        return f"{Path(rel).parent.as_posix()}/{self.cfg.layout.attachments_dir}/{Path(rel).stem}"
+        """Attachments live in the list folder (not its archive folder): <List>/_attachments/<stem>/."""
+        lid = self._list_of_rel(rel)
+        c = self.containers.get(lid) if lid else None
+        base = c.rel if c else self._logical_parent(rel)
+        return f"{base}/{self.cfg.layout.attachments_dir}/{Path(rel).stem}"
+
+    def _relocate_note(self, tid: str, rel: str, note: Note, archived: bool) -> str:
+        """Move a task note into or out of its list's archive folder."""
+        lid = self._list_of_rel(rel)
+        c = self.containers.get(lid) if lid else None
+        base = c.rel if c else self._logical_parent(rel)
+        new_rel = f"{self._arch_parent(base) if archived else base}/{Path(rel).name}"
+        if new_rel == rel:
+            return rel
+        self.writer.write_note(note, rel, "(before archive move)")
+        self.writer.move(rel, new_rel)
+        if not archived:
+            self.writer.rmdir(str(Path(rel).parent))  # empty archive folder
+        self.act('move "%s" -> "%s" (%s)', rel, new_rel, "archived" if archived else "unarchived")
+        self.index.remove(rel)
+        self.index.add(new_rel)
+        self.index._cache[new_rel] = note
+        note.path = Path(new_rel)
+        self.id_to_rel[tid] = new_rel
+        return new_rel
 
     def _move_attachments(self, old_stem: str, new_stem: str, rel: str, new_rel: str) -> None:
-        old_dir = f"{Path(rel).parent.as_posix()}/{self.cfg.layout.attachments_dir}/{old_stem}"
+        old_dir = f"{Path(self._att_dir(rel)).parent.as_posix()}/{old_stem}"
         if (self.root / old_dir).is_dir():
             new_dir = self._att_dir(new_rel)
             self.writer.move(old_dir, new_dir)

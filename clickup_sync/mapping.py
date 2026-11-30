@@ -55,6 +55,9 @@ class Ctx:
     # name resolution for wikilinks: stem -> clickup task id (None if note not linked)
     id_for_stem: Callable[[str], str | None] = lambda s: None
     stem_for_id: Callable[[str], str | None] = lambda i: None
+    # assignees: canonical username -> value written in the note, and note value -> member id
+    person_link: Callable[[str], str] = lambda name: name
+    person_id: Callable[[str], str | None] | None = None
 
     def status_to_local(self, remote: str, space_map: dict[str, str] | None = None) -> str:
         m = space_map if space_map is not None else self.cfg.status_map
@@ -268,7 +271,7 @@ def local_canon(note: Note, ctx: Ctx, checklist_names: set[str], space_status_ma
     for a in _as_list(note.get(P["assignees"])):
         p = parse_link(a)
         name = p[1] if p and p[0] == "name" else str(a)
-        mid = ctx.members_by_name.get(name.casefold())
+        mid = ctx.person_id(name) if ctx.person_id else ctx.members_by_name.get(name.casefold())
         assignees.append(ctx.members_by_id.get(mid, name) if mid else name)
     tags = sorted({str(t).lstrip("#").casefold() for t in _as_list(note.get(P["tags"]))})
     return {
@@ -318,14 +321,12 @@ def apply_to_note(note: Note, changes: dict, ctx: Ctx, *, space_status_map: dict
             # keep values we couldn't resolve (links to notes outside the sync)
             _, unresolved = _resolve_links(note.get(key), ctx, f, note)
             val = [_link_value(t, ctx) for t in v] + unresolved
-        elif f in ("assignees", "tags"):
+        elif f == "assignees":
+            val = [ctx.person_link(n) for n in v]
+        elif f == "tags":
             val = list(v)
         elif f == "archived":
-            if v:
-                changed |= note.set(key, True)
-            else:
-                changed |= note.delete(key)
-            continue
+            continue  # represented by the note's location (the list's archive folder)
         else:
             val = v
         empty = val is None or val == []

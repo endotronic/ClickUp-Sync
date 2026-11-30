@@ -23,7 +23,12 @@ layout:
   docs_dir: Docs
   checklist_heading: Checklist
   include_closed: true             # import closed tasks as notes
-  include_archived: true           # archived spaces/folders/lists/tasks sync with `archived: true`
+  include_archived: true           # archived items sync, inside `_archive/` folders
+  archive_dir: _archive
+  assignee_links: true             # assignees as [[Person]] links to person notes
+  people_dir: Assignees            # where new person notes are created
+  generate_list_notes: true        # <List>/<List>.md body = tasks in ClickUp view order (overwritten)
+  list_view_refresh_minutes: 60
   task_type: task                  # `type:` written on task notes (null to omit)
 
 docs: true

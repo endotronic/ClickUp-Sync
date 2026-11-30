@@ -8,13 +8,14 @@ Two-way sync between a ClickUp workspace and a directory of Markdown files, such
 |---|---|
 | Space | `<Space>/` directory, plus folder note `<Space>/<Space>.md` |
 | Folder | `<Space>/<Folder>/` (only real folders; ClickUp's hidden folders are skipped) |
-| List | `<…>/<List>/` with folder note `<List>.md`. The list description is the note body. |
+| List | `<…>/<List>/` with folder note `<List>.md`. Its body is generated: see "List notes" below. |
 | Task / subtask | `<List>/<Task>.md`. Subtasks sit next to their parent and have `parent: "[[Parent]]"`. |
 | Name | File name. When the name has characters a file name can't, the real name goes in `aliases`. |
-| Status, priority, assignees, tags | `status`, `priority`, `assignees`, `tags` properties |
+| Status, priority, tags | `status`, `priority`, `tags` properties |
+| Assignees | `assignees: ["[[Person]]"]`, linking to person notes. A top-level note with that name, or one in `Assignees/`, is used if it exists; otherwise one is created. Each person note carries `clickup_user_id`. |
 | Start, due, closed, created dates | `start`, `due`, `completed`, `created` (`YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM` when ClickUp has a time) |
 | Dependencies and links | `blocked_by`, `blocking`, `links` as wikilinks |
-| Archived (tasks, lists; spaces and folders read-only) | `archived: true` on the note / folder note |
+| Archived | The item moves into its parent's `_archive/` folder: `<List>/_archive/<Task>.md`, `<Space>/_archive/<List>/`, `_archive/<Space>/` |
 | Description | Note body (Markdown) |
 | Checklists | `## Checklist` sections of `- [ ]` items, nested by indentation |
 | Attachments | Files in `<List>/_attachments/<Task>/`, listed in `attachments` |
@@ -33,9 +34,13 @@ For every synced field, the state database stores the value each side had at the
   - Scalar fields go to the side edited most recently. The losing value is shown in a `> [!warning] Sync conflict` callout.
   - Descriptions are never auto-merged. The note keeps its own text, gets the ClickUp version in a callout, and is marked `sync_conflict: true`. Delete the callout and the flag when you've merged them; the next pass pushes your result.
 
+### List notes
+
+The body of each list's folder note (`<List>/<List>.md`) is generated. It lists the list's tasks as links, in the order and grouping of the list's default ClickUp view: the same tasks, the same order, the same status (or priority, assignee, tag) groups, with subtasks nested under their parents. The list description sits at the top. The body is rewritten whenever the list changes, so edits to it are lost, and a comment at the top says so. Properties you add to the note are kept. The list description is therefore read-only in the vault; edit it in ClickUp.
+
 ### Closing, archiving and deleting
 
-Closing and archiving are the soft delete. A closed task keeps its note with the closed `status` and a `completed` date. An archived task, list, folder or space keeps its note (or folder) with `archived: true`. Edits to closed and archived items sync like any other. Tasks and lists can be archived or unarchived from either side. ClickUp's API cannot archive spaces or folders, so for those the property only comes from ClickUp.
+Closing and archiving are the soft delete. A closed task keeps its note where it is, with the closed `status` and a `completed` date. An archived item moves into an `_archive/` folder next to where it was, which mirrors how ClickUp hides archived items by default. Edits to closed and archived items sync like any other. Moving a note or list folder into or out of `_archive/` archives or unarchives it in ClickUp. ClickUp's API cannot archive spaces or folders, so for those the archive folder only follows ClickUp.
 
 Deletion is real deletion on both sides:
 

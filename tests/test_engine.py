@@ -53,7 +53,9 @@ def test_import_and_idempotent(env):
     assert "*   ask about price" in text
     sub = read(vault / "Home/Chores/Buy parts.md")
     assert 'parent: "[[Fix sink - drain]]"' in sub and 'blocking:\n  - "[[Fix sink - drain]]"' in sub
-    assert read(vault / "Home/Chores/Chores.md").endswith("List about chores\n")
+    ln = read(vault / "Home/Chores/Chores.md")
+    assert "<!-- clickup-sync: generated" in ln
+    assert ln.endswith("List about chores\n\n## to do\n- [[Fix sink - drain|Fix sink / drain]]\n  - [[Buy parts]]\n")
     # second pass: no writes in either direction
     before = {p: p.read_bytes() for p in vault.rglob("*.md")}
     n = len(fake.calls)
@@ -188,32 +190,51 @@ def test_local_delete_deletes_task(env):
     assert not (vault / "Home/Chores/Gone soon.md").exists()
 
 
-def test_archive_is_a_property_both_ways(env):
+def test_archive_is_a_folder_both_ways(env):
     fake, sid, lid, vault, make = env
     a = fake.add_task(lid, "Old idea")
     b = fake.add_task(lid, "Done thing", status="complete")
     e = make()
     e.run_pass()
-    pa = vault / "Home/Chores/Old idea.md"
-    assert "status: complete" in read(vault / "Home/Chores/Done thing.md")
-    # archived in ClickUp -> property, note stays
+    live, arch = vault / "Home/Chores/Old idea.md", vault / "Home/Chores/_archive/Old idea.md"
+    assert "status: complete" in read(vault / "Home/Chores/Done thing.md")  # closed stays in place
+    # archived in ClickUp -> moved to the list's archive folder; dropped from the list note
     fake._apply(fake.tasks[a], {"archived": True})
     e.run_pass()
-    assert "archived: true" in read(pa)
-    # unarchive locally -> ClickUp
-    touch_later(pa, read(pa).replace("archived: true\n", ""))
+    assert arch.exists() and not live.exists() and "archived" not in read(arch)
+    assert "Old idea" not in read(vault / "Home/Chores/Chores.md")
+    # unarchive locally by moving it back -> ClickUp
+    arch.rename(live)
     e.run_pass()
     assert fake.tasks[a]["archived"] is False
-    # archive locally -> ClickUp; archived tasks keep syncing edits
-    touch_later(pa, read(pa).replace("type: task\n", "type: task\narchived: true\n"))
+    assert not (vault / "Home/Chores/_archive").exists()
+    # archive locally by moving it in; archived tasks keep syncing edits
+    arch.parent.mkdir()
+    live.rename(arch)
     e.run_pass()
     assert fake.tasks[a]["archived"] is True
     fake._apply(fake.tasks[a], {"priority": 1})
     e.run_pass()
-    assert "priority: urgent" in read(pa)
+    assert "priority: urgent" in read(arch)
     n = len(fake.calls)
     e.run_pass()
     assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+
+
+def test_legacy_archived_property_migrates(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Legacy")
+    fake._apply(fake.tasks[a], {"archived": True})
+    e = make()
+    e.run_pass()
+    arch = vault / "Home/Chores/_archive/Legacy.md"
+    # simulate a note written by the old layout
+    old = vault / "Home/Chores/Legacy.md"
+    arch.rename(old)
+    old.write_text(read(old).replace("type: task\n", "type: task\narchived: true\n"))
+    e.run_pass()
+    assert arch.exists() and not old.exists() and "archived:" not in read(arch)
+    assert fake.tasks[a]["archived"] is True
 
 
 def test_list_archive_and_delete(env):
@@ -223,14 +244,13 @@ def test_list_archive_and_delete(env):
     fake.add_task(lid, "Dishes")
     e = make()
     e.run_pass()
-    # archive the list in ClickUp -> folder note property; tasks still synced
+    # archive the list in ClickUp -> its folder moves to Home/_archive/; tasks still synced
     fake.lists[l2]["archived"] = True
     e.run_pass()
-    assert "archived: true" in read(vault / "Home/Errands/Errands.md")
-    assert (vault / "Home/Errands/Post office.md").exists()
-    # unarchive locally -> ClickUp
-    fn = vault / "Home/Errands/Errands.md"
-    fn.write_text(read(fn).replace("archived: true\n", ""))
+    assert (vault / "Home/_archive/Errands/Errands.md").exists() and not (vault / "Home/Errands").exists()
+    assert (vault / "Home/_archive/Errands/Post office.md").exists()
+    # unarchive locally by moving the folder back -> ClickUp
+    (vault / "Home/_archive/Errands").rename(vault / "Home/Errands")
     e.run_pass()
     assert fake.lists[l2]["archived"] is False
     # delete the list in ClickUp -> its folder goes, unsynced files stay
@@ -249,6 +269,35 @@ def test_list_archive_and_delete(env):
     e.run_pass()
     assert not [c for c in fake.calls[n:] if c[0] != "GET"]
     assert not (vault / "Home/Chores").exists()
+
+
+def test_list_note_order_and_regeneration(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Alpha")
+    b = fake.add_task(lid, "Bravo", status="in progress")
+    c = fake.add_task(lid, "Charlie")
+    fake.add_task(lid, "Closed one", status="complete")
+    e = make()
+    e.run_pass()
+    ln = vault / "Home/Chores/Chores.md"
+    body = read(ln).split("-->", 1)[1]
+    assert body == "\n\nList about chores\n\n## to do\n- [[Alpha]]\n- [[Charlie]]\n\n## in progress\n- [[Bravo]]\n"
+    # user edits to the body are overwritten on the next change; frontmatter edits survive
+    ln.write_text(read(ln).replace("type: list\n", "type: list\nmine: yes\n") + "my edit\n")
+    fake.tasks[c]["orderindex"] = "-1"  # reorder in ClickUp
+    fake._apply(fake.tasks[c], {})
+    e.run_pass()
+    text = read(ln)
+    assert "mine: yes" in text and "my edit" not in text
+    assert "## to do\n- [[Charlie]]\n- [[Alpha]]" in text
+    # ungrouped view
+    fake.grouping = "none"
+    fake._apply(fake.tasks[a], {"name": "Alpha 2"})
+    e.run_pass()
+    assert "## " not in read(ln).split("-->", 1)[1]
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if "view" in c[1]]
 
 
 def test_pull_only_recreates_deleted_note(env):
@@ -363,3 +412,44 @@ def test_space_deletion_needs_confirmation(env):
     e.confirm_deletions = True
     e.run_pass()
     assert sid not in fake.spaces
+
+
+def test_assignees_are_person_notes(env):
+    fake, sid, lid, vault, make = env
+    a = fake.add_task(lid, "Wash car", assignees=[1])
+    e = make()
+    e.run_pass()
+    text = read(vault / "Home/Chores/Wash car.md")
+    assert 'assignees:\n  - "[[Test User]]"' in text
+    person = read(vault / "Assignees/Test User.md")
+    assert "type: person" in person and 'clickup_user_id: "1"' in person
+    # a person note at the top level, renamed by the user, still resolves via clickup_user_id
+    (vault / "Assignees/Test User.md").rename(vault / "Me.md")
+    (vault / "Home/Chores/Wash car.md").write_text(text.replace("[[Test User]]", "[[Me]]"))
+    b = fake.add_task(lid, "Fold laundry", assignees=[1])
+    e.run_pass()
+    assert '"[[Me]]"' in read(vault / "Home/Chores/Fold laundry.md")
+    assert not (vault / "Assignees/Test User.md").exists()
+    # assigning locally by link pushes
+    p = vault / "Home/Chores/Wash car.md"
+    touch_later(p, read(p).replace('assignees:\n  - "[[Me]]"\n', ""))
+    e.run_pass()
+    assert fake.tasks[a]["assignees"] == []
+    touch_later(p, read(p).replace("type: task\n", 'type: task\nassignees: ["[[Me]]"]\n'))
+    e.run_pass()
+    assert [x["id"] for x in fake.tasks[a]["assignees"]] == [1]
+    n = len(fake.calls)
+    e.run_pass()
+    assert not [c for c in fake.calls[n:] if c[0] != "GET"]
+
+
+def test_plain_assignee_names_migrate_to_links(env):
+    fake, sid, lid, vault, make = env
+    fake.add_task(lid, "Old style", assignees=[1])
+    e = make()
+    e.run_pass()
+    p = vault / "Home/Chores/Old style.md"
+    p.write_text(read(p).replace('"[[Test User]]"', "Test User"))
+    e.db.kv_set("layout_version", 1)  # as if written by an older layout
+    e.run_pass()
+    assert '"[[Test User]]"' in read(p)

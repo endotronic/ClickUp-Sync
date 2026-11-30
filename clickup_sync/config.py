@@ -53,6 +53,18 @@ class LayoutConfig(BaseModel):
     folder_type: str | None = "folder"
     space_type: str | None = "space"
     doc_type: str | None = "doc"
+    # Archived items live in an archive subfolder of their parent (<List>/_archive/<Task>.md,
+    # <Space>/_archive/<List>/, _archive/<Space>/), mirroring how ClickUp hides them by default.
+    archive_dir: str = "_archive"
+    # Assignees are wikilinks to person notes. A note named after the person anywhere at the top
+    # of the sync root or in people_dir is used; otherwise one is created in people_dir.
+    assignee_links: bool = True
+    people_dir: str = "Assignees"
+    person_type: str | None = "person"
+    # List folder notes (<List>/<List>.md) get a generated body: the list's tasks as links, in the
+    # order and grouping of the list's default ClickUp view. Edits to that body are overwritten.
+    generate_list_notes: bool = True
+    list_view_refresh_minutes: float = 60.0
 
 
 class Config(BaseModel):

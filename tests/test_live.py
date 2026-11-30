@@ -165,17 +165,19 @@ def test_archive_and_delete(live):
     client, team, space, lst, eng, cfg = live
     eng.run_pass()
     ldir = cfg.vault_path / SCRATCH / sanitize(lst["name"])
-    (ldir / "Shelve me.md").write_text("---\narchived: true\n---\n")
+    (ldir / "_archive").mkdir()
+    (ldir / "_archive" / "Shelve me.md").write_text("shelved\n")
     (ldir / "Delete me.md").write_text("bye\n")
     eng.run_pass()
     ids = {}
-    for n in ("Shelve me", "Delete me"):
-        ids[n] = [l.split(": ")[1] for l in (ldir / f"{n}.md").read_text().splitlines() if l.startswith("clickup_id:")][0]
+    for n, d in (("Shelve me", ldir / "_archive"), ("Delete me", ldir)):
+        ids[n] = [l.split(": ")[1] for l in (d / f"{n}.md").read_text().splitlines() if l.startswith("clickup_id:")][0]
     assert client.task(ids["Shelve me"])["archived"] is True
     client.request("PUT", f"task/{ids['Shelve me']}", json={"archived": False})
     (ldir / "Delete me.md").unlink()
     eng.run_pass()
-    assert "archived" not in (ldir / "Shelve me.md").read_text()
+    assert (ldir / "Shelve me.md").exists() and not (ldir / "_archive").exists()
+    assert "[[Shelve me]]" in (ldir / f"{ldir.name}.md").read_text()
     with pytest.raises(Exception):
         client.task(ids["Delete me"])
     stats = eng.run_pass()
