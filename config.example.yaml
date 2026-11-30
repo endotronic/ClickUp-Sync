@@ -27,7 +27,8 @@ layout:
   archive_dir: _archive
   assignee_links: true             # assignees as [[Person]] links to person notes
   people_dir: Assignees            # where new person notes are created
-  generate_list_notes: true        # <List>/<List>.md body = tasks in ClickUp view order (overwritten)
+  generate_list_notes: true        # <List>/_INDEX.md = tasks in ClickUp view order (overwritten)
+  list_index_file: _INDEX.md
   list_view_refresh_minutes: 60
   task_type: task                  # `type:` written on task notes (null to omit)
 

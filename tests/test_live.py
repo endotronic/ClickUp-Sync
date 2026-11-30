@@ -177,8 +177,25 @@ def test_archive_and_delete(live):
     (ldir / "Delete me.md").unlink()
     eng.run_pass()
     assert (ldir / "Shelve me.md").exists() and not (ldir / "_archive").exists()
-    assert "[[Shelve me]]" in (ldir / f"{ldir.name}.md").read_text()
+    assert "[[Shelve me]]" in (ldir / "_INDEX.md").read_text()
     with pytest.raises(Exception):
         client.task(ids["Delete me"])
+    stats = eng.run_pass()
+    assert not stats, stats
+
+
+def test_list_description_and_index(live):
+    client, team, space, lst, eng, cfg = live
+    eng.run_pass()
+    ldir = cfg.vault_path / SCRATCH / sanitize(lst["name"])
+    ln = ldir / f"{ldir.name}.md"
+    ln.write_text(ln.read_text() + "Description from the vault.\n")
+    (ldir / "Indexed task.md").write_text("x\n")
+    eng.run_pass()
+    assert "Description from the vault." in (client.list(lst["id"]).get("content") or "")
+    assert "[[Indexed task]]" in (ldir / "_INDEX.md").read_text()
+    client.request("PUT", f"list/{lst['id']}", json={"name": lst["name"], "markdown_content": "Description from ClickUp."})
+    eng.run_pass()
+    assert ln.read_text().endswith("---\nDescription from ClickUp.\n")
     stats = eng.run_pass()
     assert not stats, stats

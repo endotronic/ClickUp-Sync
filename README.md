@@ -8,7 +8,7 @@ Two-way sync between a ClickUp workspace and a directory of Markdown files, such
 |---|---|
 | Space | `<Space>/` directory, plus folder note `<Space>/<Space>.md` |
 | Folder | `<Space>/<Folder>/` (only real folders; ClickUp's hidden folders are skipped) |
-| List | `<…>/<List>/` with folder note `<List>.md`. Its body is generated: see "List notes" below. |
+| List | `<…>/<List>/` with folder note `<List>.md`, whose body is the list description (two-way), plus a generated `_INDEX.md` (see below) |
 | Task / subtask | `<List>/<Task>.md`. Subtasks sit next to their parent and have `parent: "[[Parent]]"`. |
 | Name | File name. When the name has characters a file name can't, the real name goes in `aliases`. |
 | Status, priority, tags | `status`, `priority`, `tags` properties |
@@ -34,9 +34,9 @@ For every synced field, the state database stores the value each side had at the
   - Scalar fields go to the side edited most recently. The losing value is shown in a `> [!warning] Sync conflict` callout.
   - Descriptions are never auto-merged. The note keeps its own text, gets the ClickUp version in a callout, and is marked `sync_conflict: true`. Delete the callout and the flag when you've merged them; the next pass pushes your result.
 
-### List notes
+### List indexes
 
-The body of each list's folder note (`<List>/<List>.md`) is generated. It lists the list's tasks as links, in the order and grouping of the list's default ClickUp view: the same tasks, the same order, the same status (or priority, assignee, tag) groups, with subtasks nested under their parents. The list description sits at the top. The body is rewritten whenever the list changes, so edits to it are lost, and a comment at the top says so. Properties you add to the note are kept. The list description is therefore read-only in the vault; edit it in ClickUp.
+Each list folder gets a generated `_INDEX.md`, named so it sorts first in a folder view. It lists the list's tasks as links, in the order and grouping of the list's default ClickUp view: the same tasks (including tasks that live in another list but also appear in this one), the same order, the same status (or priority, assignee, tag) groups, with subtasks nested under their parents. The file is rewritten whenever the list changes, so edits to it are lost, and a comment at the top says so. If you delete it, it is regenerated.
 
 ### Closing, archiving and deleting
 

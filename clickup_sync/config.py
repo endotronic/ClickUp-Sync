@@ -61,9 +61,10 @@ class LayoutConfig(BaseModel):
     assignee_links: bool = True
     people_dir: str = "Assignees"
     person_type: str | None = "person"
-    # List folder notes (<List>/<List>.md) get a generated body: the list's tasks as links, in the
-    # order and grouping of the list's default ClickUp view. Edits to that body are overwritten.
+    # Each list folder gets a generated index (<List>/_INDEX.md): the list's tasks as links, in the
+    # order and grouping of the list's default ClickUp view. It is rewritten on every change.
     generate_list_notes: bool = True
+    list_index_file: str = "_INDEX.md"
     list_view_refresh_minutes: float = 60.0
 
 

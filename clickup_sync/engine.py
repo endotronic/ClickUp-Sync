@@ -40,7 +40,7 @@ log = logging.getLogger("clickup_sync")
 
 TASK_FIELDS = MERGE_FIELDS + ["list"]
 # Bump when the on-disk representation changes: the next pass revisits every note once.
-LAYOUT_VERSION = 2
+LAYOUT_VERSION = 3
 BODY_CONFLICT_SENTINEL = "\0unresolved-conflict"
 
 
@@ -452,6 +452,8 @@ class Engine:
                         self.dir_to_list[new_rel] = cid
                     c.rel = new_rel
                     self.db.update(kind, cid, path=new_rel)
+                if kind == "list":
+                    self._sync_list_description(c, pull, push)
         self._plan_remote_container_deletes(tree, pull)
         if push:
             self._create_local_containers(tree)
@@ -544,9 +546,9 @@ class Engine:
             owned = f"/{self.cfg.layout.attachments_dir}/" in f"/{r}"
             if p.suffix == ".md":
                 n = self.index.note(r) if r in self.index.notes else None
-                owned = n is not None and (
+                owned = p.name == self.cfg.layout.list_index_file or (n is not None and (
                     any(str(k).startswith("clickup_") for k in n.fm) or p.stem == p.parent.name
-                )
+                ))
             if owned:
                 self.writer.delete(r)
                 self.index.remove(r)
@@ -630,6 +632,59 @@ class Engine:
         self.db.update(c.kind, c.cid, extra=extra)
         return rel
 
+    def _sync_list_description(self, c: Container, pull: bool, push: bool) -> None:
+        """List description <-> body of the list's folder note."""
+        if not self.cfg.layout.folder_notes:
+            return
+        rel = self._folder_note_rel(c.rel)
+        note = self.index.note(rel) if rel in self.index.notes else None
+        if note is None:
+            return
+        remote = normalize_md(c.obj.get("content") or "")
+        row = self.db.get("list", c.cid)
+        base = (row.extra or {}).get("desc") if row else None
+        from .listnote import is_generated
+
+        if is_generated(note.body):
+            # written by the layout that generated the task list into this note: the body
+            # isn't a description, so take ClickUp's and start the history fresh
+            note.body = remote + "\n" if remote else ""
+            self.writer.write_note(note, rel, "(list description replaces generated body)")
+            self.act('restore description of list "%s" from ClickUp (task list now in %s)', c.name, self.cfg.layout.list_index_file)
+            base = {"l": normalize_md(note.body), "r": remote}
+        local = normalize_md(note.body)
+        if base is None:
+            if local == remote or not local:
+                base = {"l": local, "r": local}  # first sync: the side with content wins
+            elif not remote:
+                base = {"l": remote, "r": remote}
+        lchg = base is None or local != base["l"]
+        rchg = base is None or remote != base["r"]
+        new_base = {"l": local, "r": remote}
+        if base is None and local and remote and local != remote:
+            log.warning("list %r: description differs on both sides with no history; keeping both as is", c.name)
+        elif rchg and not lchg and pull and c.can_pull and local != remote:
+            note.body = remote + "\n" if remote else ""
+            self.writer.write_note(note, rel, "(list description)")
+            self.act('update description of list "%s" from ClickUp', c.name)
+            new_base = {"l": normalize_md(note.body), "r": remote}
+        elif lchg and not rchg and push and c.can_push and local != remote:
+            try:
+                self.client.request("PUT", f"list/{c.cid}", json={"name": c.obj["name"], "markdown_content": local})
+                self.act('update description of list "%s" in ClickUp', c.name)
+                fresh = self.client.list(c.cid) if not self.cfg.dry_run else {"content": local}
+                new_base = {"l": local, "r": normalize_md(fresh.get("content") or "")}
+            except ClickUpError as e:
+                log.error("list %s description push failed: %s", c.name, e)
+                new_base = base or new_base
+        elif lchg and rchg and local != remote and base is not None:
+            log.warning("list %r: description changed on both sides; keeping local, not pushing", c.name)
+            new_base = base
+        row = self.db.get("list", c.cid)
+        extra = dict(row.extra) if row else {}
+        extra["desc"] = new_base
+        self.db.update("list", c.cid, extra=extra)
+
     def _create_local_containers(self, tree: RemoteTree) -> None:
         """Directories created in the vault become folders/lists (and spaces, if allowed) in ClickUp."""
         # anything that is or was linked to ClickUp is not "new" (e.g. a list deleted in ClickUp
@@ -663,7 +718,7 @@ class Engine:
                 return True
             if t == self.cfg.layout.folder_type:
                 return False
-            own = [p for p in (self.root / rel).iterdir() if p.is_file() and p.suffix == ".md" and p.stem != Path(rel).name]
+            own = [p for p in (self.root / rel).iterdir() if p.is_file() and p.suffix == ".md" and p.stem != Path(rel).name and p.name != self.cfg.layout.list_index_file]
             return bool(own) or not any(has_notes(self.root / s) for s in subdirs(rel))
 
         for space in [c for c in list(self.containers.values()) if c.kind == "space"]:
@@ -741,9 +796,13 @@ class Engine:
 
     def _create_list(self, parent: Container, rel: str) -> None:
         name = self._title_for_dir(rel)
-        desc = ""  # the list note's body is generated, so it is never pushed as a description
+        fn = self._folder_note_rel(rel)
+        n = self.index.note(fn) if fn in self.index.notes else None
+        desc = normalize_md(n.body) if n is not None else ""
         path = f"folder/{parent.cid}/list" if parent.kind == "folder" else f"space/{parent.cid}/list"
         payload: dict[str, Any] = {"name": name}
+        if desc:
+            payload["markdown_content"] = desc
         try:
             l = self.client.request("POST", path, json=payload)
         except ClickUpError as e:
@@ -766,9 +825,10 @@ class Engine:
         prefix = list_rel + "/"
         skip = (prefix + self.cfg.layout.attachments_dir + "/", prefix + self.cfg.layout.docs_dir + "/")
         fn = self._folder_note_rel(list_rel)
+        index_rel = f"{list_rel}/{self.cfg.layout.list_index_file}"
         out = []
         for rel in self.index.notes:
-            if not rel.startswith(prefix) or rel == fn or rel.startswith(skip):
+            if not rel.startswith(prefix) or rel in (fn, index_rel) or rel.startswith(skip):
                 continue
             n = self.index.note(rel)
             if n is None:

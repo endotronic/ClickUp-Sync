@@ -1,9 +1,9 @@
-"""Generated list notes: <List>/<List>.md gets a body listing the list's tasks as links, in the order
-and grouping of the list's default ClickUp view.
+"""Generated list indexes: <List>/_INDEX.md lists the list's tasks as links, in the order and
+grouping of the list's default ClickUp view.
 
-The body is derived entirely from ClickUp and the task notes; it is rewritten whenever the list
-changes, so edits to it are lost (the note says so at the top). Frontmatter is left alone apart from
-the sync's own properties.
+The file is derived entirely from ClickUp and the task notes; it is rewritten whenever the list
+changes, so edits to it are lost (it says so at the top). The list's own folder note keeps the
+list description, which syncs both ways.
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .api.client import ClickUpError
-from .notes.body import normalize_md
 
 if TYPE_CHECKING:
     from .engine import Container, Engine, RemoteTree
@@ -24,6 +23,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("clickup_sync")
 
 MARKER = "<!-- clickup-sync:"
+RENDER_VERSION = 2  # bump when the output format or selection changes, to regenerate every index
 CLOSED_TYPES = ("closed", "done")
 
 
@@ -32,7 +32,7 @@ def _signature(engine: "Engine", c: "Container", tasks: list[dict]) -> str:
         (t["id"], str(t.get("date_updated")), engine.id_to_rel.get(t["id"], ""), bool(t.get("archived")))
         for t in tasks
     )
-    payload = [c.name, c.obj.get("content") or "", items]
+    payload = [RENDER_VERSION, c.name, items]
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:24]
 
 
@@ -111,11 +111,8 @@ def render(
         view_desc = f'view "{view.get("name") or "List"}"' + (f", grouped by {field}" if field else "")
     parts = [
         f'{MARKER} generated from the ClickUp list "{c.name}" ({view_desc}). '
-        "This body is rewritten whenever the list changes; edits here are lost. Edit the task notes instead. -->"
+        "This file is rewritten whenever the list changes; edits here are lost. Edit the task notes instead. -->"
     ]
-    desc = normalize_md(c.obj.get("content") or "")
-    if desc:
-        parts.append(desc)
     seen: set[str] = set()
     if not ordered:
         parts.append("_No tasks._")
@@ -137,24 +134,26 @@ def render(
 
 
 def sync_list_notes(engine: "Engine", tree: "RemoteTree") -> None:
-    if not (engine.cfg.layout.generate_list_notes and engine.cfg.layout.folder_notes):
+    if not engine.cfg.layout.generate_list_notes:
         return
     by_list: dict[str, list[dict]] = {}
     for t in tree.tasks.values():
         by_list.setdefault((t.get("list") or {}).get("id"), []).append(t)
     refresh = engine.cfg.layout.list_view_refresh_minutes * 60
     for c in [c for c in engine.containers.values() if c.kind == "list"]:
-        fn = engine._folder_note_rel(c.rel)
-        note = engine.index.note(fn) if fn in engine.index.notes else None
-        if note is None:
-            continue
+        rel = f"{c.rel}/{engine.cfg.layout.list_index_file}"
+        path = engine.root / rel
+        try:
+            current = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            current = None
         tasks = by_list.get(c.cid, [])
         sig = _signature(engine, c, tasks)
         row = engine.db.get("list", c.cid)
         extra = dict(row.extra) if row else {}
         state = extra.get("view") or {}
         fresh = time.time() - state.get("at", 0) < refresh
-        if state.get("sig") == sig and fresh and note.body.startswith(MARKER):
+        if state.get("sig") == sig and fresh and current is not None and current.startswith(MARKER):
             continue
         view = None
         ordered: list[dict] | None = None
@@ -175,16 +174,17 @@ def sync_list_notes(engine: "Engine", tree: "RemoteTree") -> None:
         if ordered is None:
             ordered = _fallback_order(engine, c, tasks, tree)
         else:
-            # the view's copy of a task may be older than ours; prefer ours for names
             # The view can lag behind (e.g. a task deleted moments ago); keep only tasks we know
             # exist, and prefer our copy's name.
-            mine = {t["id"]: t for t in tasks}
+            # Tasks can also appear in lists other than their home list, so any synced task counts.
+            mine = tree.tasks
             ordered = [dict(t, name=mine[t["id"]]["name"]) for t in ordered if t["id"] in mine]
-        body = render(engine, c, ordered, tasks, view)
-        if body != note.body:
-            note.body = body
-            engine.writer.write_note(note, fn, "(list note)")
-            engine.stats["list notes generated"] += 1
+        text = render(engine, c, ordered, tasks, view)
+        if text != current:
+            engine.writer.write_bytes(rel, text.encode("utf-8"))
+            engine.index.add(rel)
+            engine.index.forget(rel)
+            engine.stats["list indexes written"] += 1
         extra["view"] = {"sig": sig, "at": time.time(), "id": (view or {}).get("id")}
         engine.db.update("list", c.cid, extra=extra)
 

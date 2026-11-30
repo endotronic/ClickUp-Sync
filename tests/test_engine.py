@@ -53,9 +53,10 @@ def test_import_and_idempotent(env):
     assert "*   ask about price" in text
     sub = read(vault / "Home/Chores/Buy parts.md")
     assert 'parent: "[[Fix sink - drain]]"' in sub and 'blocking:\n  - "[[Fix sink - drain]]"' in sub
-    ln = read(vault / "Home/Chores/Chores.md")
-    assert "<!-- clickup-sync: generated" in ln
-    assert ln.endswith("List about chores\n\n## to do\n- [[Fix sink - drain|Fix sink / drain]]\n  - [[Buy parts]]\n")
+    assert read(vault / "Home/Chores/Chores.md").endswith("---\nList about chores\n")
+    ix = read(vault / "Home/Chores/_INDEX.md")
+    assert ix.startswith("<!-- clickup-sync: generated")
+    assert ix.endswith("-->\n\n## to do\n- [[Fix sink - drain|Fix sink / drain]]\n  - [[Buy parts]]\n")
     # second pass: no writes in either direction
     before = {p: p.read_bytes() for p in vault.rglob("*.md")}
     n = len(fake.calls)
@@ -271,7 +272,7 @@ def test_list_archive_and_delete(env):
     assert not (vault / "Home/Chores").exists()
 
 
-def test_list_note_order_and_regeneration(env):
+def test_list_index_order_and_regeneration(env):
     fake, sid, lid, vault, make = env
     a = fake.add_task(lid, "Alpha")
     b = fake.add_task(lid, "Bravo", status="in progress")
@@ -279,25 +280,47 @@ def test_list_note_order_and_regeneration(env):
     fake.add_task(lid, "Closed one", status="complete")
     e = make()
     e.run_pass()
-    ln = vault / "Home/Chores/Chores.md"
-    body = read(ln).split("-->", 1)[1]
-    assert body == "\n\nList about chores\n\n## to do\n- [[Alpha]]\n- [[Charlie]]\n\n## in progress\n- [[Bravo]]\n"
-    # user edits to the body are overwritten on the next change; frontmatter edits survive
-    ln.write_text(read(ln).replace("type: list\n", "type: list\nmine: yes\n") + "my edit\n")
+    ix = vault / "Home/Chores/_INDEX.md"
+    body = read(ix).split("-->", 1)[1]
+    assert body == "\n\n## to do\n- [[Alpha]]\n- [[Charlie]]\n\n## in progress\n- [[Bravo]]\n"
+    # edits are overwritten on the next change; the index is never a task
+    ix.write_text(read(ix) + "my edit\n")
     fake.tasks[c]["orderindex"] = "-1"  # reorder in ClickUp
     fake._apply(fake.tasks[c], {})
     e.run_pass()
-    text = read(ln)
-    assert "mine: yes" in text and "my edit" not in text
-    assert "## to do\n- [[Charlie]]\n- [[Alpha]]" in text
+    text = read(ix)
+    assert "my edit" not in text and "## to do\n- [[Charlie]]\n- [[Alpha]]" in text
+    assert not [t for t in fake.tasks.values() if t["name"] == "_INDEX"]
     # ungrouped view
     fake.grouping = "none"
     fake._apply(fake.tasks[a], {"name": "Alpha 2"})
     e.run_pass()
-    assert "## " not in read(ln).split("-->", 1)[1]
+    assert "## " not in read(ix).split("-->", 1)[1]
     n = len(fake.calls)
     e.run_pass()
     assert not [c for c in fake.calls[n:] if "view" in c[1]]
+    # deleted index comes back
+    ix.unlink()
+    e.run_pass()
+    assert ix.exists()
+
+
+def test_list_description_two_way_and_migration(env):
+    fake, sid, lid, vault, make = env
+    e = make()
+    e.run_pass()
+    ln = vault / "Home/Chores/Chores.md"
+    ln.write_text(read(ln).replace("List about chores", "Local description"))
+    e.run_pass()
+    assert fake.lists[lid]["content"] == "Local description"
+    fake.lists[lid]["content"] = "Remote description"
+    e.run_pass()
+    assert read(ln).endswith("---\nRemote description\n")
+    # a list note written by the old layout (generated body) gets the description back
+    ln.write_text(read(ln).split("---\n", 2)[0] + "---\n" + read(ln).split("---\n", 2)[1] + "---\n<!-- clickup-sync: generated ... -->\n\n## to do\n- [[X]]\n")
+    e.run_pass()
+    assert read(ln).endswith("---\nRemote description\n")
+    assert fake.lists[lid]["content"] == "Remote description"
 
 
 def test_pull_only_recreates_deleted_note(env):
