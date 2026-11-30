@@ -56,7 +56,7 @@ def test_import_and_idempotent(env):
     assert read(vault / "Home/Chores/Chores.md").endswith("---\nList about chores\n")
     ix = read(vault / "Home/Chores/_INDEX.md")
     assert ix.startswith("<!-- clickup-sync: generated")
-    assert ix.endswith("-->\n\n## to do\n- [[Fix sink - drain|Fix sink / drain]]\n  - [[Buy parts]]\n")
+    assert ix.endswith("-->\n\n[↑ Home](<../_INDEX.md>) · [Chores](<Chores.md>)\n\n## to do\n- [[Fix sink - drain|Fix sink / drain]]\n  - [[Buy parts]]\n")
     # second pass: no writes in either direction
     before = {p: p.read_bytes() for p in vault.rglob("*.md")}
     n = len(fake.calls)
@@ -282,7 +282,7 @@ def test_list_index_order_and_regeneration(env):
     e.run_pass()
     ix = vault / "Home/Chores/_INDEX.md"
     body = read(ix).split("-->", 1)[1]
-    assert body == "\n\n## to do\n- [[Alpha]]\n- [[Charlie]]\n\n## in progress\n- [[Bravo]]\n"
+    assert body == "\n\n[↑ Home](<../_INDEX.md>) · [Chores](<Chores.md>)\n\n## to do\n- [[Alpha]]\n- [[Charlie]]\n\n## in progress\n- [[Bravo]]\n"
     # edits are overwritten on the next change; the index is never a task
     ix.write_text(read(ix) + "my edit\n")
     fake.tasks[c]["orderindex"] = "-1"  # reorder in ClickUp
@@ -295,7 +295,7 @@ def test_list_index_order_and_regeneration(env):
     fake.grouping = "none"
     fake._apply(fake.tasks[a], {"name": "Alpha 2"})
     e.run_pass()
-    assert "## " not in read(ix).split("-->", 1)[1]
+    assert "\n## " not in read(ix).split("-->", 1)[1]
     n = len(fake.calls)
     e.run_pass()
     assert not [c for c in fake.calls[n:] if "view" in c[1]]
@@ -545,3 +545,37 @@ def test_index_nests_subtasks_of_tasks_from_other_lists(env):
     make().run_pass()
     ix = read(vault / "Home/Chores/_INDEX.md")
     assert "- [[Big project]]\n  - [[Step one]]" in ix
+
+
+def test_hierarchy_indexes(env):
+    fake, sid, lid, vault, make = env
+    fid = fake.add_folder(sid, "Projects")
+    pl = fake.add_list(sid, "Alpha", folder_id=fid)
+    fake.add_task(pl, "Design")
+    fake.add_task(lid, "Dishes")
+    fake.add_task(lid, "Done", status="complete")
+    old = fake.add_list(sid, "Old stuff")
+    fake.lists[old]["archived"] = True
+    d = fake.add_doc("Plan", {"id": sid, "type": 4})
+    fake.add_page(d, "Plan", "x")
+    fake.add_space("Work")
+    e = make()
+    e.run_pass()
+    root = read(vault / "_INDEX.md")
+    assert "- [Home](<Home/_INDEX.md>)\n- [Work](<Work/_INDEX.md>)" in root
+    home = read(vault / "Home/_INDEX.md")
+    assert "[↑ All spaces](<../_INDEX.md>) · [Home](<Home.md>)" in home
+    assert "- [Projects](<Projects/_INDEX.md>)\n  - [Alpha (1 open)](<Projects/Alpha/_INDEX.md>)\n- [Chores (1 open)](<Chores/_INDEX.md>)" in home
+    assert "## Docs\n- [Plan](<Docs/Plan/Plan.md>)" in home
+    assert "## Archived\n- [Old stuff (0 open)](<_archive/Old stuff/_INDEX.md>)" in home
+    folder = read(vault / "Home/Projects/_INDEX.md")
+    assert "[↑ Home](<../_INDEX.md>)" in folder and "- [Alpha (1 open)](<Alpha/_INDEX.md>)" in folder
+    assert "[↑ Projects](<../_INDEX.md>)" in read(vault / "Home/Projects/Alpha/_INDEX.md")
+    assert "[↑ Home](<../../_INDEX.md>)" in read(vault / "Home/_archive/Old stuff/_INDEX.md")
+    # every link in every index resolves to a file
+    import re
+    for ix in vault.rglob("_INDEX.md"):
+        for target in re.findall(r"\]\(<([^>]+)>\)", read(ix)):
+            assert (ix.parent / target).resolve().exists(), (ix, target)
+    stats = e.run_pass()
+    assert not stats, stats

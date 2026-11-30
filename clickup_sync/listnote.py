@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("clickup_sync")
 
 MARKER = "<!-- clickup-sync:"
-RENDER_VERSION = 3  # bump when the output format or selection changes, to regenerate every index
+RENDER_VERSION = 4  # bump when the output format or selection changes, to regenerate every index
 CLOSED_TYPES = ("closed", "done")
 
 
@@ -111,7 +111,8 @@ def render(
         view_desc = f'view "{view.get("name") or "List"}"' + (f", grouped by {field}" if field else "")
     parts = [
         f'{MARKER} generated from the ClickUp list "{c.name}" ({view_desc}). '
-        "This file is rewritten whenever the list changes; edits here are lost. Edit the task notes instead. -->"
+        "This file is rewritten whenever the list changes; edits here are lost. Edit the task notes instead. -->",
+        nav_line(engine, c),
     ]
     seen: set[str] = set()
     if not ordered:
@@ -192,3 +193,144 @@ def sync_list_notes(engine: "Engine", tree: "RemoteTree") -> None:
 
 def is_generated(body: str) -> bool:
     return body.startswith(MARKER)
+
+
+# ------------------------------------------------------------------ hierarchy indexes
+def md_link(label: str, from_dir: str, to_rel: str) -> str:
+    """Relative Markdown link (works in Obsidian, git web views and plain editors)."""
+    import os
+
+    path = os.path.relpath(to_rel, from_dir or ".").replace(os.sep, "/")
+    label = label.replace("[", "\\[").replace("]", "\\]")
+    return f"[{label}](<{path}>)"
+
+
+def _index_rel(engine: "Engine", dir_rel: str) -> str:
+    f = engine.cfg.layout.list_index_file
+    return f"{dir_rel}/{f}" if dir_rel else f
+
+
+def _parent_container(engine: "Engine", c: "Container") -> "Container | None":
+    tree = engine._tree
+    if c.kind == "space" or tree is None:
+        return None
+    if c.kind == "folder":
+        return engine.containers.get(c.space_id)
+    l = tree.lists.get(c.cid) or {}
+    return engine.containers.get(l.get("_folder_id") or l.get("_space_id"))
+
+
+def nav_line(engine: "Engine", c: "Container") -> str:
+    """'↑ Parent · Folder note' line at the top of an index."""
+    parent = _parent_container(engine, c)
+    up = md_link(f"↑ {parent.name}" if parent else "↑ All spaces", c.rel, _index_rel(engine, parent.rel if parent else ""))
+    bits = [up]
+    if engine.cfg.layout.folder_notes:
+        bits.append(md_link(c.name, c.rel, engine._folder_note_rel(c.rel)))
+    return " · ".join(bits)
+
+
+def _open_count(tree: "RemoteTree", list_id: str) -> int:
+    return sum(
+        1
+        for t in tree.tasks.values()
+        if (t.get("list") or {}).get("id") == list_id
+        and not t.get("archived")
+        and (t.get("status") or {}).get("type") not in CLOSED_TYPES
+    )
+
+
+def _order(obj: dict) -> tuple:
+    try:
+        return (0, float(obj.get("orderindex")))
+    except (TypeError, ValueError):
+        return (1, 0.0)
+
+
+def _doc_entries(engine: "Engine", base_dir: str, from_dir: str) -> tuple[list[str], list[str]]:
+    """Links to the docs under <base_dir>/Docs (live, archived): each doc's main page."""
+    out: tuple[list[str], list[str]] = ([], [])
+    docs = engine.root / (f"{base_dir}/{engine.cfg.layout.docs_dir}" if base_dir else engine.cfg.layout.docs_dir)
+    for archived, d in ((False, docs), (True, docs / engine.cfg.layout.archive_dir)):
+        if not d.is_dir():
+            continue
+        for doc in sorted((p for p in d.iterdir() if p.is_dir() and p.name != engine.cfg.layout.archive_dir), key=lambda p: p.name.casefold()):
+            pages = sorted(doc.glob("*.md"), key=lambda p: (p.stem != doc.name, p.name.casefold()))
+            if not pages:
+                continue
+            rel = pages[0].relative_to(engine.root).as_posix()
+            out[1 if archived else 0].append(f"- {md_link(doc.name, from_dir, rel)}")
+    return out
+
+
+def _container_line(engine: "Engine", c: "Container", from_dir: str, tree: "RemoteTree", depth: int = 0) -> list[str]:
+    pad = "  " * depth
+    label = c.name
+    if c.kind == "list":
+        label += f" ({_open_count(tree, c.cid)} open)"
+    lines = [f"{pad}- {md_link(label, from_dir, _index_rel(engine, c.rel))}"]
+    if c.kind == "folder":
+        # an archived folder shows all its lists; a live one only its live lists (its archived
+        # lists are in its own index)
+        kids = _children(engine, c, tree, archived=False)
+        if c.archived:
+            kids += _children(engine, c, tree, archived=True)
+        for l in kids:
+            lines += _container_line(engine, l, from_dir, tree, depth + 1)
+    return lines
+
+
+def _children(engine: "Engine", c: "Container | None", tree: "RemoteTree", archived: bool) -> list["Container"]:
+    """Direct children in ClickUp's order: folders first, then lists (spaces at the root)."""
+    if c is None:
+        kids = [engine.containers[s] for s in tree.spaces if s in engine.containers]
+        return [k for k in kids if k.archived == archived]
+    if c.kind == "space":
+        folders = [engine.containers[f] for f, o in sorted(tree.folders.items(), key=lambda kv: _order(kv[1])) if o["space"]["id"] == c.cid and f in engine.containers]
+        lists = [engine.containers[l] for l, o in sorted(tree.lists.items(), key=lambda kv: _order(kv[1])) if o["_space_id"] == c.cid and not o["_folder_id"] and l in engine.containers]
+        kids = folders + lists
+    elif c.kind == "folder":
+        kids = [engine.containers[l] for l, o in sorted(tree.lists.items(), key=lambda kv: _order(kv[1])) if o["_folder_id"] == c.cid and l in engine.containers]
+    else:
+        kids = []
+    return [k for k in kids if k.archived == archived]
+
+
+def render_container_index(engine: "Engine", c: "Container | None", tree: "RemoteTree") -> str:
+    here = c.rel if c else ""
+    what = f'the ClickUp {c.kind} "{c.name}"' if c else "the ClickUp workspace"
+    parts = [
+        f"{MARKER} generated index of {what}. This file is rewritten whenever the structure changes; "
+        "edits here are lost. -->"
+    ]
+    if c is not None:
+        parts.append(nav_line(engine, c))
+    live = sum((_container_line(engine, k, here, tree) for k in _children(engine, c, tree, archived=False)), [])
+    archived = sum((_container_line(engine, k, here, tree) for k in _children(engine, c, tree, archived=True)), [])
+    docs, arch_docs = _doc_entries(engine, here, here)
+    parts.append("\n".join(live) if live else "_Nothing here yet._")
+    if docs:
+        parts.append("## Docs\n" + "\n".join(docs))
+    if archived:
+        parts.append("## Archived\n" + "\n".join(archived))
+    if arch_docs:
+        parts.append("## Archived docs\n" + "\n".join(arch_docs))
+    return "\n\n".join(parts) + "\n"
+
+
+def sync_hierarchy_indexes(engine: "Engine", tree: "RemoteTree") -> None:
+    """_INDEX.md for the root, every space and every folder (lists have their own, above)."""
+    if not engine.cfg.layout.generate_list_notes:
+        return
+    targets: list["Container | None"] = [None] + [c for c in engine.containers.values() if c.kind in ("space", "folder")]
+    for c in targets:
+        rel = _index_rel(engine, c.rel if c else "")
+        text = render_container_index(engine, c, tree)
+        try:
+            current = (engine.root / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            current = None
+        if text != current:
+            engine.writer.write_bytes(rel, text.encode("utf-8"))
+            engine.index.add(rel)
+            engine.stats["indexes written"] += 1

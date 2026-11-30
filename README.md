@@ -34,7 +34,17 @@ For every synced field, the state database stores the value each side had at the
   - Scalar fields go to the side edited most recently. The losing value is shown in a `> [!warning] Sync conflict` callout.
   - Descriptions are never auto-merged. The note keeps its own text, gets the ClickUp version in a callout, and is marked `sync_conflict: true`. Delete the callout and the flag when you've merged them; the next pass pushes your result.
 
-### List indexes
+### Indexes
+
+Every level gets a generated `_INDEX.md` (named so it sorts first), so the whole workspace can be browsed from the top:
+
+- `_INDEX.md` at the root links each space's index, in ClickUp's order, with archived spaces and workspace docs in their own sections.
+- A space's or folder's `_INDEX.md` links its folders (with their lists nested), then its lists, each with its count of open tasks. It also links the docs at that level, followed by "Archived" and "Archived docs" sections.
+- Every index starts with a link up to its parent's index and a link to the folder note.
+
+Indexes link to each other with relative Markdown links (`[To Do List](<To Do List/_INDEX.md>)`), because every index has the same name. These work wherever the sync directory sits inside a vault, and in git web views. Task links stay wikilinks. Like list indexes, these files are rewritten when the structure changes.
+
+#### List indexes
 
 Each list folder gets a generated `_INDEX.md`, named so it sorts first in a folder view. It lists the list's tasks as links, in the order and grouping of the list's default ClickUp view: the same tasks (including tasks that live in another list but also appear in this one), the same order, the same status (or priority, assignee, tag) groups, with subtasks nested under their parents. The file is rewritten whenever the list changes, so edits to it are lost, and a comment at the top says so. If you delete it, it is regenerated.
 

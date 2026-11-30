@@ -289,7 +289,7 @@ class Engine:
             self._sync_structure(tree, pull, push)
             self._sync_tasks(tree, pull, push)
             if pull:
-                from .listnote import sync_list_notes
+                from .listnote import sync_hierarchy_indexes, sync_list_notes
 
                 sync_list_notes(self, tree)
             # empty archive folders serve no purpose
@@ -304,6 +304,8 @@ class Engine:
                     sync_docs(self, pull, push)
                 except ClickUpError as e:
                     log.warning("docs sync skipped: %s", e)
+            if pull:
+                sync_hierarchy_indexes(self, tree)
             self.last_pass = time.time()
             self.db.kv_set("last_full_pass", int(self.last_pass * 1000))
             if self._migrating and not self.stats.get("errors"):
