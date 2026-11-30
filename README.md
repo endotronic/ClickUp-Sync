@@ -279,6 +279,7 @@ HTTP endpoints:
 ## Not built yet
 
 - Comments, custom fields, time tracking, goals, whiteboards and chat.
+- Stories and custom task types (milestones and the like). Tasks of other types sync as plain tasks.
 - Adding a task to an additional list from the vault. Multi-list tasks are shown, not edited.
 - Status, dates and priority of lists, folders and spaces.
 - Deleting docs or doc pages, in either direction.
@@ -291,6 +292,8 @@ HTTP endpoints:
 
 - Archive spaces, folders or docs.
 - Move a list between folders.
+- Reorder lists. Every list's `orderindex` is 0, and updates ignore it. New lists are created in the order their notes were written, but if the sidebar order is wrong, drag them in ClickUp.
+- Reorder tasks. There is no endpoint for manual order. New tasks are created in the order their notes were written, and ClickUp shows them in that order. Later reordering has to be done in ClickUp.
 - Turn a subtask back into a top-level task.
 - Delete attachments or doc pages.
 - Read some legacy docs, which return 403.
